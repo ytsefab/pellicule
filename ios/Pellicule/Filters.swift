@@ -41,7 +41,17 @@ struct ColorMatrix: Codable {
             "inputBVector": CIVector(x: m[10], y: m[11], z: m[12], w: m[13]),
             "inputAVector": CIVector(x: m[15], y: m[16], z: m[17], w: m[18]),
             "inputBiasVector": CIVector(x: m[4] / 255, y: m[9] / 255, z: m[14] / 255, w: m[19] / 255),
-        ]).applyingFilter("CIColorClamp")
+        ]).clampedToOutput()
+    }
+}
+
+private extension CIImage {
+    /// Limite les couleurs à celles de Display P3. Sur l'échelle sRGB, une couleur étendue sort de 0–1 :
+    /// la limiter là la ramènerait au sRGB.
+    func clampedToOutput() -> CIImage {
+        guard let wide = matchedFromWorkingSpace(to: Look.outputSpace)?.applyingFilter("CIColorClamp"),
+              let back = wide.matchedToWorkingSpace(from: Look.outputSpace) else { return applyingFilter("CIColorClamp") }
+        return back
     }
 }
 

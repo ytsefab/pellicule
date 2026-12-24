@@ -49,7 +49,10 @@ enum Look {
 
     /// Espace de travail : sRGB non linéaire, comme sur Android (les matrices de couleur y ont été réglées).
     static let workingSpace = CGColorSpace(name: CGColorSpace.extendedSRGB)!
-    static let outputSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    /// Aperçu, vignettes et photo enregistrée : couleurs étendues.
+    static let outputSpace = CGColorSpace(name: CGColorSpace.displayP3)!
+    /// Couleurs écrites dans le code (scène dessinée, bruit du grain).
+    private static let drawingSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
     // Distances au point net (en part du petit côté pour le rond, de la hauteur pour la bande) :
     // net jusqu'à [0], flou léger complet à [1], flou marqué complet à [2].
@@ -164,7 +167,7 @@ enum Look {
             px[i * 4 + 3] = UInt8(a)
         }
         return CIImage(bitmapData: Data(px), bytesPerRow: size * 4, size: CGSize(width: size, height: size),
-                       format: .RGBA8, colorSpace: outputSpace)
+                       format: .RGBA8, colorSpace: drawingSpace)
     }()
 
     private static func grain(_ img: CIImage, _ e: CGRect, _ offset: CGPoint) -> CIImage {
@@ -207,19 +210,19 @@ enum Look {
     /// Petite scène dessinée, affichée dans les vignettes de filtres avant que la caméra démarre.
     static func sampleScene(width: Int = 120, height: Int = 160) -> CGImage? {
         guard let c = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                space: outputSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                                space: drawingSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         let w = CGFloat(width)
         let h = CGFloat(height)
         // Repère en haut à gauche, comme le dessin Android.
         c.translateBy(x: 0, y: h)
         c.scaleBy(x: 1, y: -1)
         func color(_ hex: UInt32) -> CGColor {
-            CGColor(colorSpace: outputSpace, components: [CGFloat((hex >> 16) & 0xFF) / 255,
+            CGColor(colorSpace: drawingSpace, components: [CGFloat((hex >> 16) & 0xFF) / 255,
                                                           CGFloat((hex >> 8) & 0xFF) / 255,
                                                           CGFloat(hex & 0xFF) / 255, 1])!
         }
         let horizon = h * 0.62
-        if let sky = CGGradient(colorsSpace: outputSpace, colors: [color(0x5E93B8), color(0xF3C9A1)] as CFArray, locations: [0, 1]) {
+        if let sky = CGGradient(colorsSpace: drawingSpace, colors: [color(0x5E93B8), color(0xF3C9A1)] as CFArray, locations: [0, 1]) {
             c.saveGState()
             c.clip(to: CGRect(x: 0, y: 0, width: w, height: horizon))
             c.drawLinearGradient(sky, start: .zero, end: CGPoint(x: 0, y: horizon), options: [])

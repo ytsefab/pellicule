@@ -2,6 +2,36 @@ import AVFoundation
 import CoreImage
 import QuartzCore
 
+/// Objectifs d'une caméra, avec les grossissements que l'utilisateur connaît : 1 = grand-angle, 0,5 = ultra grand-angle.
+struct Lenses {
+    /// Un grossissement par objectif, du plus large au plus long.
+    let zooms: [CGFloat]
+    /// Zoom d'AVFoundation quand l'utilisateur lit 1× : iOS compte à partir de l'objectif le plus large.
+    let base: CGFloat
+
+    static let single = Lenses(switchOver: [], wide: 0)
+
+    /// `switchOver` : zooms où iOS passe à l'objectif suivant. `wide` : rang du grand-angle.
+    init(switchOver: [CGFloat], wide: Int) {
+        let starts = [1] + switchOver
+        let base = starts[wide]
+        self.base = base
+        zooms = starts.map { ($0 / base * 10).rounded() / 10 }
+    }
+
+    /// Touches proposées : les objectifs, complétés par un zoom numérique 2× et 4× s'ils n'en ont pas l'équivalent.
+    var steps: [CGFloat] {
+        let longest = zooms.last ?? 1
+        let digital: [CGFloat] = longest <= 2 ? [2, 4] : longest >= 3 ? [2] : []
+        return (zooms + digital.filter { !zooms.contains($0) }).sorted()
+    }
+
+    func index(for zoom: CGFloat) -> Int { zooms.lastIndex { $0 <= zoom } ?? 0 }
+
+    /// Un zoom affiché comme celui d'un objectif est exactement celui-là : « 1× » ne vient jamais de l'ultra grand-angle.
+    func snapped(_ zoom: CGFloat) -> CGFloat { zooms.first { abs($0 - zoom) <= 0.05 } ?? zoom }
+}
+
 /// Session caméra : flux d'aperçu (redressé en portrait) et prise de photo.
 final class Camera: NSObject {
     let session = AVCaptureSession()
@@ -28,10 +58,16 @@ final class Camera: NSObject {
 
     // Copies pour l'interface, sur le fil principal. `input` et `device` ne servent que sur `sessionQueue`.
     private(set) var isFront = false
+    /// Zoom affiché (1 = grand-angle).
     private(set) var zoom: CGFloat = 1
+    private(set) var lenses = Lenses.single
     private var maxZoom: CGFloat = 10
 
     private var device: AVCaptureDevice? { input?.device }
+    // Sur `sessionQueue` : objectifs de la caméra ouverte, zoom affiché de chaque caméra et rang de l'objectif en service.
+    private var deviceLenses = Lenses.single
+    private var zooms: [AVCaptureDevice.Position: CGFloat] = [:]
+    private var lens: Int?
     private var wantsRunning = false
     private var failures = 0
     private var lastFailure: CFTimeInterval = 0
@@ -49,6 +85,7 @@ final class Camera: NSObject {
         sessionQueue.async {
             self.wantsRunning = true
             let ok = self.configure(position: position)
+            self.applyZoom()
             if ok, !self.session.isRunning { self.session.startRunning() }
             self.publish { completion(ok) }
         }
@@ -73,6 +110,7 @@ final class Camera: NSObject {
         sessionQueue.async {
             let next: AVCaptureDevice.Position = self.device?.position == .front ? .back : .front
             let ok = self.configure(position: next)
+            self.applyZoom()
             self.publish { completion(ok) }
         }
     }
@@ -80,11 +118,13 @@ final class Camera: NSObject {
     /// Recopie l'état de la caméra pour l'interface, puis appelle `then` sur le fil principal.
     private func publish(_ then: @escaping () -> Void) {
         let front = device?.position == .front
-        let zoom = device?.videoZoomFactor ?? 1
-        let maxZoom = min(device?.maxAvailableVideoZoomFactor ?? 10, 10)
+        let zoom = zooms[device?.position ?? .back] ?? 1
+        let lenses = deviceLenses
+        let maxZoom = min((device?.maxAvailableVideoZoomFactor ?? 10) / lenses.base, 10)
         DispatchQueue.main.async {
             self.isFront = front
             self.zoom = zoom
+            self.lenses = lenses
             self.maxZoom = maxZoom
             then()
         }
@@ -98,7 +138,10 @@ final class Camera: NSObject {
 
     private func runIfWanted() {
         guard wantsRunning, input != nil else { return }
-        if !session.isRunning { session.startRunning() }
+        if !session.isRunning {
+            session.startRunning()
+            applyZoom(again: true)   // iOS a pu changer d'objectif ou de zoom pendant l'arrêt.
+        }
         if session.isRunning { report(.running) }
     }
 
@@ -147,8 +190,7 @@ final class Camera: NSObject {
 
         let previous = input
         if let previous { session.removeInput(previous) }
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
-                ?? AVCaptureDevice.default(for: .video),
+        guard let device = Camera.bestDevice(position),
               let newInput = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(newInput) else {
             if let previous, session.canAddInput(previous) { session.addInput(previous) }
@@ -156,6 +198,8 @@ final class Camera: NSObject {
         }
         session.addInput(newInput)
         input = newInput
+        deviceLenses = Camera.lenses(of: device)
+        lens = nil
 
         if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) {
             videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
@@ -182,9 +226,30 @@ final class Camera: NSObject {
             if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             device.isSubjectAreaChangeMonitoringEnabled = true
+            // Sans cela, iOS remplacerait de lui-même l'objectif choisi, de près ou en basse lumière.
+            if device.primaryConstituentDeviceSwitchingBehavior != .unsupported {
+                device.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [])
+            }
             device.unlockForConfiguration()
         }
         return true
+    }
+
+    /// À l'arrière, la caméra qui réunit le plus d'objectifs : iOS passe de l'un à l'autre sans couper l'image.
+    private static func bestDevice(_ position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        let groups: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera]
+        for type in (position == .back ? groups : []) + [.builtInWideAngleCamera] {
+            if let device = AVCaptureDevice.default(type, for: .video, position: position) { return device }
+        }
+        return AVCaptureDevice.default(for: .video)
+    }
+
+    private static func lenses(of device: AVCaptureDevice) -> Lenses {
+        let switchOver = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+        guard device.position == .back, !switchOver.isEmpty,
+              let wide = device.constituentDevices.firstIndex(where: { $0.deviceType == .builtInWideAngleCamera }),
+              wide <= switchOver.count else { return .single }
+        return Lenses(switchOver: switchOver, wide: wide)
     }
 
     private func setPortrait(_ connection: AVCaptureConnection) {
@@ -199,13 +264,42 @@ final class Camera: NSObject {
 
     /// Zoom demandé, limité à ce que la caméra permet. Fil principal.
     func setZoom(_ factor: CGFloat) {
-        let wanted = min(max(factor, 1), maxZoom)
+        let wanted = lenses.snapped(min(max(factor, lenses.zooms[0]), maxZoom))
         zoom = wanted
+        let front = isFront
         sessionQueue.async {
-            guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
-            device.videoZoomFactor = min(max(wanted, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
-            device.unlockForConfiguration()
+            // La caméra a pu changer entre-temps : ce zoom n'est pas pour elle.
+            guard let device = self.device, (device.position == .front) == front else { return }
+            self.zooms[device.position] = wanted
+            self.applyZoom()
         }
+    }
+
+    /// Règle l'objectif et le zoom de la caméra ouverte sur le nombre affiché. Sur `sessionQueue`.
+    private func applyZoom(again: Bool = false) {
+        guard let device, (try? device.lockForConfiguration()) != nil else { return }
+        let zoom = zooms[device.position] ?? 1
+        let next = deviceLenses.index(for: zoom)
+        let changed = next != lens
+        let locks = changed || again
+        lens = next
+        let factor = zoom * deviceLenses.base
+        // Le verrou interdit les zooms plus larges que l'objectif : il passe avant le zoom pour élargir, après pour rapprocher.
+        let wider = factor < device.videoZoomFactor
+        if locks, wider { lock(device, to: next) }
+        device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        if locks, !wider { lock(device, to: next) }
+        device.unlockForConfiguration()
+        // Une mise au point faite avec un objectif ne vaut pas pour l'autre.
+        if changed { setFocus(device, point: CGPoint(x: 0.5, y: 0.5), mode: .continuousAutoFocus) }
+    }
+
+    /// Garde l'objectif choisi. Avant iOS 27, ce n'est pas possible : si la scène est trop sombre ou trop proche au
+    /// passage de 0,5× à 1×, iOS peut garder un moment l'ultra grand-angle, recadré.
+    private func lock(_ device: AVCaptureDevice, to index: Int) {
+        guard #available(iOS 27.0, *), device.isPrimaryConstituentDeviceSwitchingBehaviorLockedWithDeviceSupported,
+              device.constituentDevices.indices.contains(index) else { return }
+        device.setPrimaryConstituentDeviceSwitchingBehaviorLockedWith(device.constituentDevices[index])
     }
 
     /// Luminosité de la scène (EV à 100 ISO), déduite de l'exposition choisie par l'iPhone :
@@ -249,7 +343,9 @@ final class Camera: NSObject {
 
     private func setFocus(_ device: AVCaptureDevice, point: CGPoint, mode: AVCaptureDevice.FocusMode) {
         guard (try? device.lockForConfiguration()) != nil else { return }
-        if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(mode) {
+        // Un ultra grand-angle sans autofocus (iPhone 14) garde sa mise au point fixe ; le toucher y règle l'exposition.
+        let fixed = mode == .autoFocus && device.activePrimaryConstituent?.isFocusPointOfInterestSupported == false
+        if !fixed, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(mode) {
             device.focusPointOfInterest = point
             device.focusMode = mode
         }
@@ -273,14 +369,20 @@ final class Camera: NSObject {
                 completion(nil)
                 return
             }
+            // Original en HEIC de très haute qualité : la seule compression JPEG est celle de la photo finale.
+            // À 1, il pèse bien plus lourd et se traite plus lentement, sans différence visible.
+            let codecs = self.photoOutput.availablePhotoCodecTypes
             let settings: AVCapturePhotoSettings
-            if self.photoOutput.availablePhotoCodecTypes.contains(.jpeg) {
-                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            if let codec = [AVVideoCodecType.hevc, .jpeg].first(where: codecs.contains) {
+                settings = AVCapturePhotoSettings(format: [
+                    AVVideoCodecKey: codec,
+                    AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 0.98],
+                ])
             } else {
                 settings = AVCapturePhotoSettings()
             }
             if self.photoOutput.supportedFlashModes.contains(flash) { settings.flashMode = flash }
-            settings.photoQualityPrioritization = .balanced
+            settings.photoQualityPrioritization = .quality
             let id = settings.uniqueID
             let delegate = PhotoDelegate { data in
                 self.sessionQueue.async { self.pending[id] = nil }

@@ -332,50 +332,59 @@ final class GalleryButton: UIControl {
 
 /// Touches de zoom posées sur l'image. La touche active affiche le zoom exact (après un pincement).
 final class ZoomBar: UIView {
-    static let size = CGSize(width: 156, height: 44)
-    private static let steps: [CGFloat] = [1, 2, 4]
+    static let height: CGFloat = 44
+    private static let buttonWidth: CGFloat = 52
+    private var steps: [CGFloat] = []
     private var buttons: [UIButton] = []
 
     var onSelect: ((CGFloat) -> Void)?
 
     init() {
-        super.init(frame: CGRect(origin: .zero, size: ZoomBar.size))
+        super.init(frame: .zero)
         backgroundColor = Palette.card
-        layer.cornerRadius = ZoomBar.size.height / 2
-        let w = ZoomBar.size.width / CGFloat(ZoomBar.steps.count)
-        for i in ZoomBar.steps.indices {
-            let b = UIButton(type: .custom)
-            b.frame = CGRect(x: CGFloat(i) * w, y: 0, width: w, height: ZoomBar.size.height)
-            b.layer.cornerRadius = ZoomBar.size.height / 2
-            b.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
-            b.tag = i
-            b.addTarget(self, action: #selector(tapped(_:)), for: .touchUpInside)
-            buttons.append(b)
-            addSubview(b)
-        }
-        show(1)
+        layer.cornerRadius = ZoomBar.height / 2
+        show(1, steps: Lenses.single.steps)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ zoom: CGFloat) {
+    /// `steps` : touches de la caméra ouverte. Quatre touches sont un peu plus étroites, pour tenir sur une image étroite.
+    func show(_ zoom: CGFloat, steps: [CGFloat]) {
+        if steps != self.steps { build(steps) }
         let shown = (zoom * 10).rounded() / 10
-        let active = ZoomBar.steps.lastIndex { $0 <= shown } ?? 0
+        let active = steps.lastIndex { $0 <= shown } ?? 0
         for (i, b) in buttons.enumerated() {
             let on = i == active
-            let number = on ? shown : ZoomBar.steps[i]
+            let number = on ? shown : steps[i]
             let whole = number == number.rounded()
             let text = String(format: whole ? "%.0f" : "%.1f", Double(number)).replacingOccurrences(of: ".", with: ",")
             b.setTitle(text + "×", for: .normal)
             b.setTitleColor(on ? Palette.bg : Palette.ink, for: .normal)
             b.backgroundColor = on ? Palette.ink : .clear
-            b.accessibilityLabel = "Zoom \(text)"
+            b.accessibilityLabel = number < 1 ? "Zoom \(text), ultra grand-angle" : "Zoom \(text)"
             b.accessibilityTraits = on ? [.button, .selected] : .button
         }
     }
 
+    private func build(_ steps: [CGFloat]) {
+        self.steps = steps
+        buttons.forEach { $0.removeFromSuperview() }
+        let w = steps.count > 3 ? 48 : ZoomBar.buttonWidth
+        buttons = steps.indices.map { i in
+            let b = UIButton(type: .custom)
+            b.frame = CGRect(x: CGFloat(i) * w, y: 0, width: w, height: ZoomBar.height)
+            b.layer.cornerRadius = ZoomBar.height / 2
+            b.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+            b.tag = i
+            b.addTarget(self, action: #selector(tapped(_:)), for: .touchUpInside)
+            addSubview(b)
+            return b
+        }
+        frame.size = CGSize(width: CGFloat(steps.count) * w, height: ZoomBar.height)
+    }
+
     @objc private func tapped(_ b: UIButton) {
-        onSelect?(ZoomBar.steps[b.tag])
+        onSelect?(steps[b.tag])
     }
 }
 

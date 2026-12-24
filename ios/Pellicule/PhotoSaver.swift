@@ -1,5 +1,7 @@
+import ImageIO
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 /// Pourquoi une photo n'est pas (ou peut-être pas) dans Photos.
 enum SaveFailure {
@@ -39,11 +41,13 @@ enum PhotoSaver {
     }
 
     /// `completion` (fil quelconque) reçoit nil une fois la photo confirmée par Photos.
-    static func save(_ jpeg: Data, name: String, completion: @escaping (SaveFailure?) -> Void) {
+    static func save(_ jpeg: Data, name: String, date: Date, completion: @escaping (SaveFailure?) -> Void) {
         PHPhotoLibrary.shared().performChanges({
             let options = PHAssetResourceCreationOptions()
             options.originalFilename = name
-            PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpeg, options: options)
+            let request = PHAssetCreationRequest.forAsset()
+            request.creationDate = date   // Classe la photo au moment où elle a été prise, même enregistrée plus tard.
+            request.addResource(with: .photo, data: jpeg, options: options)
         }, completionHandler: { ok, error in
             completion(ok ? nil : failure(from: error))
         })
@@ -67,10 +71,16 @@ enum PhotoSaver {
         return .other
     }
 
+    /// Si le rendu a échoué, la photo partagée est l'original : HEIC, ou JPEG.
+    private static func fileExtension(of photo: Data) -> String {
+        CGImageSourceCreateWithData(photo as CFData, nil).flatMap(CGImageSourceGetType)
+            .flatMap { UTType($0 as String)?.preferredFilenameExtension }?.replacingOccurrences(of: "jpeg", with: "jpg") ?? "jpg"
+    }
+
     /// Feuille de partage du système. Les photos passent par un fichier, ou telles quelles s'il n'y a plus de place.
     static func share(_ photos: [Data], from controller: UIViewController, source: UIView, onClose: (() -> Void)? = nil) {
         let items: [Any] = photos.enumerated().compactMap { i, jpeg in
-            let name = i == 0 ? "Pellicule.jpg" : "Pellicule \(i + 1).jpg"
+            let name = (i == 0 ? "Pellicule." : "Pellicule \(i + 1).") + fileExtension(of: jpeg)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
             do {
                 try jpeg.write(to: url, options: .atomic)

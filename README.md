@@ -9,6 +9,8 @@ Appareil photo Android avec filtres en direct, dans l'esprit de Retrica.
   curseur Léger / Fort.
 - Vignette et grain de film, minuteur 3 s / 10 s, flash (flash écran pour les selfies)
 - Toucher pour faire la mise au point, pincer pour zoomer, double toucher pour changer de caméra
+- Sur iPhone, tous les objectifs arrière : touche **0,5×** pour l'ultra grand-angle, **1×** pour le grand-angle, et le téléobjectif
+  s'il y en a un
 - Les boutons de volume déclenchent aussi la photo (sur iPhone, à partir d'iOS 17.2)
 - Sur iPhone, à partir d'iOS 18 : bouton **Pellicule** à ajouter au centre de contrôle, pour ouvrir l'app d'un geste
 - Photos enregistrées dans la galerie : album **Pellicule** sur Android, avec toutes les autres photos sur

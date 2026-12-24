@@ -47,7 +47,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private var cameraReady = false
     private var cameraStarting = false
     private var switching = false
-    /// Du déclenchement à la fin du rendu.
+    /// Du déclenchement à l'écriture de l'original sur disque.
     private var busy = false
     /// Du déclenchement à la réception de l'image : la caméra ne doit pas être coupée entre les deux.
     private var capturing = false
@@ -59,6 +59,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private var countdownLeft = 0
     private var countdownTimer: Timer?
     private var lastPhoto: Data?
+    private var lastPhotoDate = Date.distantPast
     private var savedBrightness: CGFloat?
     private var pinchStart: CGFloat = 1
     private var pinched = false
@@ -135,9 +136,8 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         metalLayer = previewView.metalLayer
         camera.onFrame = { [weak self] frame in self?.drawFrame(frame) }
         camera.onState = { [weak self] state in self?.cameraChanged(state) }
-        pipeline.onShutterFree = { [weak self] in self?.busy = false }
-        pipeline.onSaved = { [weak self] jpeg, thumb in self?.photoSaved(jpeg, thumb) }
-        pipeline.onFailed = { [weak self] jpeg, thumb in self?.photoFailed(jpeg, thumb) }
+        pipeline.onSaved = { [weak self] jpeg, thumb, date in self?.photoSaved(jpeg, thumb, date) }
+        pipeline.onFailed = { [weak self] jpeg, thumb, date in self?.photoFailed(jpeg, thumb, date) }
         pipeline.onBlocked = { [weak self] in self?.photosBlocked() }
         pipeline.start()
 
@@ -566,7 +566,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         zoomBar.onSelect = { [weak self] zoom in
             guard let self else { return }
             self.camera.setZoom(zoom)
-            self.zoomBar.show(self.camera.zoom)
+            self.updateZoomBar()
         }
         blurSlider.addTarget(self, action: #selector(onBlurSlider), for: .valueChanged)
         blurSlider.addTarget(self, action: #selector(savePrefs), for: [.touchUpInside, .touchUpOutside, .touchCancel])
@@ -608,10 +608,14 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             pinchStart = camera.zoom
         case .changed:
             camera.setZoom(pinchStart * g.scale)
-            zoomBar.show(camera.zoom)
+            updateZoomBar()
         default:
             break
         }
+    }
+
+    private func updateZoomBar() {
+        zoomBar.show(camera.zoom, steps: camera.lenses.steps)
     }
 
     @objc private func onTab(_ tab: TabButton) {
@@ -803,7 +807,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             previewFrame.frame = frame
             previewFrame.layoutIfNeeded()
         }
-        zoomBar.frame.origin = CGPoint(x: frame.minX + 14, y: frame.maxY - 14 - ZoomBar.size.height)
+        zoomBar.frame.origin = CGPoint(x: frame.minX + 14, y: frame.maxY - 14 - ZoomBar.height)
         if abs(aspect - previewAspect) > 0.0001 {
             previewAspect = aspect
             pushLook()
@@ -966,6 +970,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             guard let self else { return }
             self.cameraStarting = false
             self.cameraReady = ok
+            self.updateZoomBar()
             if ok {
                 self.hidePanel()
                 self.updateCameraRunning()
@@ -1003,7 +1008,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         camera.switchCamera { [weak self] _ in
             guard let self else { return }
             self.switching = false
-            self.zoomBar.show(self.camera.zoom)   // Chaque caméra garde son propre zoom.
+            self.updateZoomBar()   // Chaque caméra garde son propre zoom.
         }
     }
 
@@ -1107,21 +1112,18 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         if screenFlash { hideScreenFlash() }
         capturing = false
         updateCameraRunning()
-        if !ok {
-            busy = false
-            toast("La photo n’a pas pu être prise. Réessaie.")
-        }
-        pipeline.releaseAfterFiles()
+        if !ok { toast("La photo n’a pas pu être prise. Réessaie.") }
+        pipeline.releaseAfterFiles { self.busy = false }
     }
 
-    private func photoSaved(_ jpeg: Data, _ thumb: CGImage?) {
-        showThumbnail(jpeg, thumb)
+    private func photoSaved(_ jpeg: Data, _ thumb: CGImage?, _ date: Date) {
+        showThumbnail(jpeg, thumb, date)
         galleryButton.waiting = pipeline.blocked.count
     }
 
     /// La photo est gardée : la miniature la montre avec un repère. Le message vient de `photosBlocked`.
-    private func photoFailed(_ jpeg: Data?, _ thumb: CGImage?) {
-        showThumbnail(jpeg, thumb)
+    private func photoFailed(_ jpeg: Data?, _ thumb: CGImage?, _ date: Date) {
+        showThumbnail(jpeg, thumb, date)
         galleryButton.waiting = pipeline.blocked.count
     }
 
@@ -1134,7 +1136,10 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         }
     }
 
-    private func showThumbnail(_ jpeg: Data?, _ thumb: CGImage?) {
+    /// Garde la photo la plus récente : une photo en retard peut finir après elle.
+    private func showThumbnail(_ jpeg: Data?, _ thumb: CGImage?, _ date: Date) {
+        guard date >= lastPhotoDate else { return }
+        if jpeg != nil { lastPhotoDate = date }
         if let jpeg { lastPhoto = jpeg }
         if let thumb { galleryButton.showPhoto(UIImage(cgImage: thumb)) }
         galleryButton.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
@@ -1234,6 +1239,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         alert.addAction(UIAlertAction(title: "Supprimer", style: .destructive) { _ in
             self.pipeline.discard(jobs)
             self.lastPhoto = nil
+            self.lastPhotoDate = .distantPast
             self.galleryButton.showIcon()
             self.nextBlockedPhoto()
         })

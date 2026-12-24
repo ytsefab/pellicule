@@ -49,16 +49,12 @@ final class PhotoJob {
     var memory: Data?
     /// Son rendu, gardé en mémoire dans le même cas.
     var memoryRendered: Data?
-    /// Vient d'être prise : le déclencheur attend la fin de son premier rendu.
-    var isFresh: Bool
     /// Pourquoi elle n'est pas enregistrée ; nil tant qu'elle peut avancer toute seule. Fil principal.
     var failure: SaveFailure?
 
-    init(id: String, info: Info, memory: Data? = nil, isFresh: Bool) {
+    init(id: String, info: Info) {
         self.id = id
         self.info = info
-        self.memory = memory
-        self.isFresh = isFresh
     }
 
     var fileName: String { "Pellicule_\(Int(info.date.timeIntervalSince1970)).jpg" }
@@ -78,6 +74,7 @@ final class PhotoStore {
     }
 
     private func folder(_ job: PhotoJob) -> URL { root.appendingPathComponent(job.id, isDirectory: true) }
+    /// HEIC ou JPEG selon l'appareil : le nom date de la 1.2, dont les photos en attente doivent rester lisibles.
     private func original(_ job: PhotoJob) -> URL { folder(job).appendingPathComponent("original.jpg") }
     private func rendered(_ job: PhotoJob) -> URL { folder(job).appendingPathComponent("rendu.jpg") }
     private func infoFile(_ job: PhotoJob) -> URL { folder(job).appendingPathComponent("reglages.json") }
@@ -85,7 +82,7 @@ final class PhotoStore {
 
     /// Met une photo de côté. Si le disque la refuse, elle reste en mémoire.
     func add(_ data: Data, info: PhotoJob.Info) -> PhotoJob {
-        let job = PhotoJob(id: UUID().uuidString, info: info, isFresh: true)
+        let job = PhotoJob(id: UUID().uuidString, info: info)
         do {
             try files.createDirectory(at: folder(job), withIntermediateDirectories: true)
             var url = root
@@ -107,7 +104,7 @@ final class PhotoStore {
         var jobs: [PhotoJob] = []
         for url in folders {
             let job = PhotoJob(id: url.lastPathComponent,
-                               info: PhotoJob.Info(date: Date(), settings: LookSettings(), orientation: 1), isFresh: false)
+                               info: PhotoJob.Info(date: Date(), settings: LookSettings(), orientation: 1))
             // « .fini » : déjà confirmée par Photos, il ne restait qu'à effacer. Sans original : rien à récupérer.
             guard url.pathExtension != "fini", files.fileExists(atPath: original(job).path) else {
                 try? files.removeItem(at: url)
@@ -171,8 +168,6 @@ final class PhotoStore {
 
     /// Le renommage est instantané : une fermeture pendant l'effacement ne fait pas revenir la photo.
     func remove(_ job: PhotoJob) {
-        job.memory = nil
-        job.memoryRendered = nil
         let done = folder(job).appendingPathExtension("fini")
         do {
             try files.moveItem(at: folder(job), to: done)
@@ -190,11 +185,12 @@ final class PhotoStore {
 final class PhotoPipeline {
     /// Au-delà, le déclencheur refuse plutôt que d'effacer une photo en attente.
     static let limit = 20
+    /// Même chose pour les photos que le disque n'a pas pu recevoir : elles occupent la mémoire.
+    static let memoryLimit = 3
 
-    /// Le rendu de la photo qui vient d'être prise est terminé, ou remis à plus tard.
-    var onShutterFree: (() -> Void)?
-    var onSaved: ((_ jpeg: Data, _ thumb: CGImage?) -> Void)?
-    var onFailed: ((_ jpeg: Data?, _ thumb: CGImage?) -> Void)?
+    /// `date` : moment de la prise de vue (les photos ne finissent pas dans l'ordre où elles sont prises).
+    var onSaved: ((_ jpeg: Data, _ thumb: CGImage?, _ date: Date) -> Void)?
+    var onFailed: ((_ jpeg: Data?, _ thumb: CGImage?, _ date: Date) -> Void)?
     /// La file est arrêtée et de nouvelles photos sont bloquées : un seul message pour toutes.
     var onBlocked: (() -> Void)?
 
@@ -216,7 +212,9 @@ final class PhotoPipeline {
 
     /// Photos qui attendent une décision ou un nouvel essai.
     var blocked: [PhotoJob] { jobs.filter { $0.failure != nil } }
-    var isFull: Bool { jobs.count >= PhotoPipeline.limit }
+    var isFull: Bool {
+        jobs.count >= PhotoPipeline.limit || jobs.filter { $0.memory != nil }.count >= PhotoPipeline.memoryLimit
+    }
 
     /// Reprend les photos laissées par le lancement précédent.
     func start() {
@@ -311,8 +309,13 @@ final class PhotoPipeline {
     }
 
     /// Comme `release`, une fois la photo reçue écrite sur disque et entrée dans la file.
-    func releaseAfterFiles() {
-        files.async { DispatchQueue.main.async { self.release() } }
+    func releaseAfterFiles(_ then: @escaping () -> Void) {
+        files.async {
+            DispatchQueue.main.async {
+                then()
+                self.release()
+            }
+        }
     }
 
     private func endBackgroundTask() {
@@ -323,17 +326,14 @@ final class PhotoPipeline {
 
     // MARK: - Traitement
 
+    /// La photo la plus récente d'abord : c'est celle que l'utilisateur attend.
     private func pump() {
-        guard !working, let job = jobs.first(where: { $0.failure == nil }) else { return }
+        guard !working, let job = jobs.last(where: { $0.failure == nil }) else { return }
         working = true
         hold()
         render.async {
             let prepared = autoreleasepool { self.prepare(job) }
             DispatchQueue.main.async {
-                if job.isFresh {
-                    job.isFresh = false
-                    self.onShutterFree?()
-                }
                 switch prepared {
                 case .ready(let jpeg, let thumb): self.save(job, jpeg, thumb)
                 case .later: self.pause()
@@ -372,7 +372,7 @@ final class PhotoPipeline {
             if let refusal { return self.finish(job, refusal, jpeg, thumb) }
             self.files.async {
                 self.store.markSaving(true, job)
-                PhotoSaver.save(jpeg, name: job.fileName) { failure in
+                PhotoSaver.save(jpeg, name: job.fileName, date: job.info.date) { failure in
                     self.files.async {
                         if failure == nil { self.store.remove(job) } else { self.store.markSaving(false, job) }
                         DispatchQueue.main.async { self.finish(job, failure, jpeg, thumb) }
@@ -386,10 +386,10 @@ final class PhotoPipeline {
         job.failure = failure
         if failure == nil, let jpeg {
             jobs.removeAll { $0 === job }
-            onSaved?(jpeg, thumb)
+            onSaved?(jpeg, thumb, job.info.date)
         } else {
             newFailure = true
-            onFailed?(jpeg, thumb)
+            onFailed?(jpeg, thumb, job.info.date)
         }
         working = false
         pump()
@@ -413,7 +413,7 @@ final class PhotoPipeline {
     private func reportBlocked() {
         guard let job = blocked.last else { return }
         newFailure = true
-        preview(job) { data in self.onFailed?(data, data.flatMap(PhotoPipeline.thumbnail)) }
+        preview(job) { data in self.onFailed?(data, data.flatMap(PhotoPipeline.thumbnail), job.info.date) }
     }
 
     private static func thumbnail(_ jpeg: Data) -> CGImage? {
