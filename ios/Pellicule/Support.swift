@@ -2,13 +2,19 @@ import CoreMotion
 import ImageIO
 import UIKit
 
-/// Noir chaud de chambre noire, blanc papier, or de boîte de pellicule.
+/// Couleurs de l'interface : claires ou sombres selon le réglage du téléphone.
 enum Palette {
-    static let bg = UIColor(hex: 0x0F0E0D)
-    static let surface = UIColor(hex: 0x1D1B19)
-    static let ink = UIColor(hex: 0xF4EFE7)
-    static let inkDim = UIColor(hex: 0x9E988F)
-    static let accent = UIColor(hex: 0xE8C07A)
+    /// Fond uni sous les commandes.
+    static let bg = UIColor(light: 0xEDF0F3, dark: 0x101317)
+    /// Boutons et cartes posés sur le fond ou sur l'image.
+    static let card = UIColor(light: 0xFFFFFF, dark: 0x242A31)
+    static let ink = UIColor(light: 0x0E1116, dark: 0xF3F5F7)
+    static let inkDim = UIColor(light: 0x4B545F, dark: 0xA9B3BE)
+    static let accent = UIColor(light: 0x1F3DFF, dark: 0x8FA2FF)
+    /// Texte et icônes posés sur la couleur d'accent.
+    static let onAccent = UIColor(light: 0xFFFFFF, dark: 0x0B0E1C)
+    /// Photo non enregistrée.
+    static let alert = UIColor(hex: 0xC62828)
     static let flash = UIColor(hex: 0xFFF8EE)
 }
 
@@ -17,20 +23,10 @@ extension UIColor {
         self.init(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
                   blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
     }
-}
 
-extension UIFont {
-    static func serifItalic(_ size: CGFloat) -> UIFont {
-        let base = UIFont.systemFont(ofSize: size)
-        guard let serif = base.fontDescriptor.withDesign(.serif),
-              let italic = serif.withSymbolicTraits(.traitItalic) else { return base }
-        return UIFont(descriptor: italic, size: size)
-    }
-
-    static func serif(_ size: CGFloat) -> UIFont {
-        let base = UIFont.systemFont(ofSize: size)
-        guard let serif = base.fontDescriptor.withDesign(.serif) else { return base }
-        return UIFont(descriptor: serif, size: size)
+    /// Couleur qui suit le thème clair ou sombre du téléphone.
+    convenience init(light: UInt32, dark: UInt32) {
+        self.init { $0.userInterfaceStyle == .dark ? UIColor(hex: dark) : UIColor(hex: light) }
     }
 }
 

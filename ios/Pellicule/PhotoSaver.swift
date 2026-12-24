@@ -1,45 +1,92 @@
 import Photos
 import UIKit
 
-enum PhotoSaver {
-    /// Ajoute la photo à la galerie (accès « ajout seulement » : Pellicule ne lit pas tes photos).
-    static func save(_ jpeg: Data, completion: @escaping (Bool) -> Void) {
-        let write = {
-            PHPhotoLibrary.shared().performChanges({
-                let options = PHAssetResourceCreationOptions()
-                options.originalFilename = "Pellicule_\(Int(Date().timeIntervalSince1970)).jpg"
-                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpeg, options: options)
-            }, completionHandler: { ok, _ in
-                DispatchQueue.main.async { completion(ok) }
-            })
+/// Pourquoi une photo n'est pas (ou peut-être pas) dans Photos.
+enum SaveFailure {
+    case denied, restricted, space, render, uncertain, other
+
+    var message: String {
+        switch self {
+        case .denied: return "Pellicule n’a pas le droit d’ajouter des photos. Autorise-le dans les réglages de Pellicule, rubrique Photos."
+        case .restricted: return "L’ajout de photos est bloqué sur cet iPhone, par exemple par Temps d’écran."
+        case .space: return "Il n’y a plus assez de place sur l’iPhone. Libère de l’espace, puis réessaie."
+        case .render: return "La photo n’a pas pu être préparée."
+        case .uncertain: return "L’app s’est fermée pendant l’enregistrement. Regarde dans Photos si la photo y est déjà."
+        case .other: return "Photos n’a pas accepté la photo."
         }
-        switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
-        case .authorized, .limited:
-            write()
-        case .notDetermined:
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-                if status == .authorized || status == .limited {
-                    write()
-                } else {
-                    DispatchQueue.main.async { completion(false) }
-                }
+    }
+}
+
+/// Ajout à la photothèque (accès « ajout seulement » : Pellicule ne lit pas tes photos).
+enum PhotoSaver {
+    private static var status: PHAuthorizationStatus { PHPhotoLibrary.authorizationStatus(for: .addOnly) }
+    static var isAllowed: Bool { status == .authorized || status == .limited }
+    static var mustAsk: Bool { status == .notDetermined }
+
+    /// Demande l'accès si besoin. `completion` (fil principal) reçoit nil si l'ajout est permis.
+    static func authorize(completion: @escaping (SaveFailure?) -> Void) {
+        func answer(_ status: PHAuthorizationStatus) -> SaveFailure? {
+            switch status {
+            case .authorized, .limited: return nil
+            case .restricted: return .restricted
+            default: return .denied
             }
-        default:
-            completion(false)
+        }
+        guard mustAsk else { return completion(answer(status)) }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            DispatchQueue.main.async { completion(answer(status)) }
         }
     }
 
-    /// Feuille de partage pour la photo (fichier JPEG temporaire, pour garder la qualité d'origine).
-    static func share(_ jpeg: Data, from controller: UIViewController, source: UIView) {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Pellicule.jpg")
-        do {
-            try jpeg.write(to: url, options: .atomic)
-        } catch {
+    /// `completion` (fil quelconque) reçoit nil une fois la photo confirmée par Photos.
+    static func save(_ jpeg: Data, name: String, completion: @escaping (SaveFailure?) -> Void) {
+        PHPhotoLibrary.shared().performChanges({
+            let options = PHAssetResourceCreationOptions()
+            options.originalFilename = name
+            PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpeg, options: options)
+        }, completionHandler: { ok, error in
+            completion(ok ? nil : failure(from: error))
+        })
+    }
+
+    static func failure(from error: Error?) -> SaveFailure {
+        var next = error as NSError?
+        while let e = next {
+            if e.domain == PHPhotosErrorDomain {
+                switch PHPhotosError.Code(rawValue: e.code) {
+                case .accessUserDenied: return .denied
+                case .accessRestricted: return .restricted
+                case .notEnoughSpace: return .space
+                default: break
+                }
+            }
+            if e.domain == NSCocoaErrorDomain, e.code == NSFileWriteOutOfSpaceError { return .space }
+            if e.domain == NSPOSIXErrorDomain, e.code == Int(ENOSPC) { return .space }
+            next = e.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return .other
+    }
+
+    /// Feuille de partage du système. Les photos passent par un fichier, ou telles quelles s'il n'y a plus de place.
+    static func share(_ photos: [Data], from controller: UIViewController, source: UIView, onClose: (() -> Void)? = nil) {
+        let items: [Any] = photos.enumerated().compactMap { i, jpeg in
+            let name = i == 0 ? "Pellicule.jpg" : "Pellicule \(i + 1).jpg"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            do {
+                try jpeg.write(to: url, options: .atomic)
+                return url
+            } catch {
+                return UIImage(data: jpeg)
+            }
+        }
+        guard !items.isEmpty else {
+            onClose?()
             return
         }
-        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
         sheet.popoverPresentationController?.sourceView = source
         sheet.popoverPresentationController?.sourceRect = source.bounds
+        sheet.completionWithItemsHandler = { _, _, _, _ in onClose?() }
         controller.present(sheet, animated: true)
     }
 }
@@ -55,6 +102,7 @@ final class PhotoViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         modalTransitionStyle = .crossDissolve
+        overrideUserInterfaceStyle = .dark   // La photo est toujours présentée sur fond noir.
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -78,7 +126,7 @@ final class PhotoViewController: UIViewController {
         shareButton.setImage(UIImage(systemName: "square.and.arrow.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)), for: .normal)
         shareButton.setTitle("  Partager", for: .normal)
         shareButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        shareButton.tintColor = Palette.bg
+        shareButton.tintColor = Palette.onAccent
         shareButton.backgroundColor = Palette.accent
         shareButton.layer.cornerRadius = 22
         shareButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 22, bottom: 0, right: 22)
@@ -113,6 +161,6 @@ final class PhotoViewController: UIViewController {
     }
 
     @objc private func share() {
-        PhotoSaver.share(jpeg, from: self, source: shareButton)
+        PhotoSaver.share([jpeg], from: self, source: shareButton)
     }
 }

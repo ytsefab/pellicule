@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage
+import QuartzCore
 
 /// Session caméra : flux d'aperçu (redressé en portrait) et prise de photo.
 final class Camera: NSObject {
@@ -14,27 +15,57 @@ final class Camera: NSObject {
     /// Chaque image de l'aperçu, en portrait (et en miroir pour la caméra frontale). Appelé hors du fil principal.
     var onFrame: ((CIImage) -> Void)?
 
-    var device: AVCaptureDevice? { input?.device }
-    var isFront: Bool { device?.position == .front }
+    enum State {
+        case running
+        /// iOS a coupé la caméra et la rendra tout seul.
+        case interrupted(String)
+        case restarting
+        case failed
+    }
+
+    /// Changements d'état de la session, sur le fil principal.
+    var onState: ((State) -> Void)?
+
+    // Copies pour l'interface, sur le fil principal. `input` et `device` ne servent que sur `sessionQueue`.
+    private(set) var isFront = false
+    private(set) var zoom: CGFloat = 1
+    private var maxZoom: CGFloat = 10
+
+    private var device: AVCaptureDevice? { input?.device }
+    private var wantsRunning = false
+    private var failures = 0
+    private var lastFailure: CFTimeInterval = 0
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(sessionInterrupted(_:)), name: .AVCaptureSessionWasInterrupted, object: session)
+        center.addObserver(self, selector: #selector(sessionInterruptionEnded), name: .AVCaptureSessionInterruptionEnded, object: session)
+        center.addObserver(self, selector: #selector(sessionFailed(_:)), name: .AVCaptureSessionRuntimeError, object: session)
+    }
 
     /// Démarre la caméra. `completion` (fil principal) reçoit false si aucune caméra n'a pu s'ouvrir.
     func start(position: AVCaptureDevice.Position, completion: @escaping (Bool) -> Void) {
         sessionQueue.async {
+            self.wantsRunning = true
             let ok = self.configure(position: position)
             if ok, !self.session.isRunning { self.session.startRunning() }
-            DispatchQueue.main.async { completion(ok) }
+            self.publish { completion(ok) }
         }
     }
 
     func pause() {
         sessionQueue.async {
+            self.wantsRunning = false
             if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
     func resume() {
         sessionQueue.async {
-            if self.input != nil, !self.session.isRunning { self.session.startRunning() }
+            self.wantsRunning = true
+            self.failures = 0
+            self.runIfWanted()
         }
     }
 
@@ -42,7 +73,70 @@ final class Camera: NSObject {
         sessionQueue.async {
             let next: AVCaptureDevice.Position = self.device?.position == .front ? .back : .front
             let ok = self.configure(position: next)
-            DispatchQueue.main.async { completion(ok) }
+            self.publish { completion(ok) }
+        }
+    }
+
+    /// Recopie l'état de la caméra pour l'interface, puis appelle `then` sur le fil principal.
+    private func publish(_ then: @escaping () -> Void) {
+        let front = device?.position == .front
+        let zoom = device?.videoZoomFactor ?? 1
+        let maxZoom = min(device?.maxAvailableVideoZoomFactor ?? 10, 10)
+        DispatchQueue.main.async {
+            self.isFront = front
+            self.zoom = zoom
+            self.maxZoom = maxZoom
+            then()
+        }
+    }
+
+    // MARK: - Interruptions et erreurs
+
+    private func report(_ state: State) {
+        DispatchQueue.main.async { self.onState?(state) }
+    }
+
+    private func runIfWanted() {
+        guard wantsRunning, input != nil else { return }
+        if !session.isRunning { session.startRunning() }
+        if session.isRunning { report(.running) }
+    }
+
+    @objc private func sessionInterrupted(_ note: Notification) {
+        let raw = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+        switch raw.flatMap(AVCaptureSession.InterruptionReason.init(rawValue:)) {
+        case .videoDeviceNotAvailableInBackground:
+            break   // L'app n'est plus à l'écran : rien à signaler.
+        case .videoDeviceInUseByAnotherClient:
+            report(.interrupted("Une autre app utilise la caméra. L’image reviendra dès qu’elle sera libre."))
+        case .videoDeviceNotAvailableWithMultipleForegroundApps:
+            report(.interrupted("La caméra n’est pas disponible quand plusieurs apps sont affichées."))
+        case .videoDeviceNotAvailableDueToSystemPressure:
+            report(.interrupted("L’iPhone est trop chaud ou trop sollicité. L’image reviendra dans un moment."))
+        default:
+            report(.interrupted("La caméra est en pause. L’image reviendra dans un moment."))
+        }
+    }
+
+    @objc private func sessionInterruptionEnded() {
+        sessionQueue.async { self.runIfWanted() }
+    }
+
+    /// Relance la session, trois fois au plus ; ensuite, c'est à l'utilisateur de demander.
+    @objc private func sessionFailed(_ note: Notification) {
+        sessionQueue.async {
+            guard self.wantsRunning else { return }
+            let now = CACurrentMediaTime()
+            if now - self.lastFailure > 30 { self.failures = 0 }
+            self.lastFailure = now
+            self.failures += 1
+            guard self.failures <= 3 else { return self.report(.failed) }
+            self.report(.restarting)
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.5 * Double(self.failures)) {
+                guard self.wantsRunning else { return }
+                if self.session.isRunning { self.session.stopRunning() }
+                self.runIfWanted()
+            }
         }
     }
 
@@ -103,14 +197,35 @@ final class Camera: NSObject {
 
     // MARK: - Réglages pendant la prise de vue
 
-    var zoom: CGFloat { device?.videoZoomFactor ?? 1 }
-
+    /// Zoom demandé, limité à ce que la caméra permet. Fil principal.
     func setZoom(_ factor: CGFloat) {
+        let wanted = min(max(factor, 1), maxZoom)
+        zoom = wanted
         sessionQueue.async {
             guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
-            let upper = min(device.maxAvailableVideoZoomFactor, 10)
-            device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), upper)
+            device.videoZoomFactor = min(max(wanted, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
+        }
+    }
+
+    /// Luminosité de la scène (EV à 100 ISO), déduite de l'exposition choisie par l'iPhone :
+    /// environ 12 à 15 dehors le jour, 5 à 7 dans une pièce bien éclairée, moins de 4 dans la pénombre.
+    static func sceneBrightness(aperture: Float, seconds: Double, iso: Float) -> Double? {
+        guard aperture > 0, seconds > 0, iso > 0 else { return nil }
+        return log2(Double(aperture * aperture) / seconds) - log2(Double(iso) / 100)
+    }
+
+    static let darkScene = 4.0
+
+    /// La scène est-elle assez sombre pour le flash automatique ? `completion` sur le fil principal.
+    func checkDarkness(completion: @escaping (Bool) -> Void) {
+        sessionQueue.async {
+            var dark = false
+            if let device = self.device {
+                let ev = Camera.sceneBrightness(aperture: device.lensAperture, seconds: device.exposureDuration.seconds, iso: device.iso)
+                dark = ev.map { $0 < Camera.darkScene } ?? false
+            }
+            DispatchQueue.main.async { completion(dark) }
         }
     }
 
@@ -147,7 +262,11 @@ final class Camera: NSObject {
 
     // MARK: - Prise de vue
 
-    /// Prend une photo. `completion` reçoit les données de l'image (ou nil), hors du fil principal.
+    /**
+     Prend une photo. `completion` reçoit les données de l'image (ou nil), hors du fil principal.
+     Sans réponse au bout de 10 s, elle reçoit nil pour rendre la main ; si l'image arrive quand même
+     ensuite, `completion` est rappelée avec elle : elle n'est pas perdue.
+     */
     func capture(flash: AVCaptureDevice.FlashMode, completion: @escaping (Data?) -> Void) {
         sessionQueue.async {
             guard self.session.isRunning, self.photoOutput.connection(with: .video) != nil else {
@@ -169,6 +288,9 @@ final class Camera: NSObject {
             }
             self.pending[id] = delegate
             self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+            self.sessionQueue.asyncAfter(deadline: .now() + 10) {
+                if self.pending[id] != nil { completion(nil) }
+            }
         }
     }
 }

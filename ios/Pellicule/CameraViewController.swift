@@ -7,8 +7,10 @@ private enum FlashMode: Int {
     case on = 1
     case auto = 2
 
-    var title: String { ["Sans flash", "Flash", "Flash auto"][rawValue] }
-    var symbol: String { ["bolt.slash.fill", "bolt.fill", "bolt.badge.a.fill"][rawValue] }
+    var title: String { ["Désactivé", "Activé", "Automatique"][rawValue] }
+    var symbol: String { self == .off ? "bolt.slash.fill" : "bolt.fill" }
+    /// Mot affiché sous l'éclair.
+    var short: String { ["Non", "Oui", "Auto"][rawValue] }
     var device: AVCaptureDevice.FlashMode { [AVCaptureDevice.FlashMode.off, .on, .auto][rawValue] }
 }
 
@@ -17,7 +19,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private let shared = SharedLook()
     private let tracker = OrientationTracker()
     private let defaults = UserDefaults.standard
-    private let photoQueue = DispatchQueue(label: "pellicule.photo", qos: .userInitiated)
+    private let pipeline = PhotoPipeline()
     private let thumbQueue = DispatchQueue(label: "pellicule.thumbs", qos: .utility)
 
     // Réglages (mémorisés)
@@ -44,7 +46,16 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     // Prise de vue
     private var cameraReady = false
     private var cameraStarting = false
+    private var switching = false
+    /// Du déclenchement à la fin du rendu.
     private var busy = false
+    /// Du déclenchement à la réception de l'image : la caméra ne doit pas être coupée entre les deux.
+    private var capturing = false
+    /// La dernière photo ou la feuille de partage est ouverte.
+    private var covered = false
+    private var failureShown = false
+    private var failureWaiting = false
+    private var toastWaiting: String?
     private var countdownLeft = 0
     private var countdownTimer: Timer?
     private var lastPhoto: Data?
@@ -59,36 +70,52 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private var thumbTime: CFTimeInterval = 0
 
     // Vues
-    private let topBar = UIStackView()
-    private let flashButton = ToolButton(symbol: FlashMode.off.symbol, title: FlashMode.off.title)
-    private let timerButton = ToolButton(symbol: "timer", title: "Minuteur")
-    private let vignetteButton = ToolButton(symbol: "camera.aperture", title: "Vignette")
-    private let grainButton = ToolButton(symbol: "aqi.medium", title: "Grain")
-    private let blurButton = ToolButton(symbol: "scope", title: "Flou")
-    private let formatButton = ToolButton(symbol: "aspectratio", title: "4:3")
-    private let topScrim = GradientView(colors: [Palette.bg.withAlphaComponent(0.7), Palette.bg.withAlphaComponent(0)], locations: [0, 1])
+    private let flashButton = CardButton(label: "Flash", symbol: FlashMode.off.symbol)
+    private let timerButton = CardButton(label: "Minuteur", symbol: "timer")
+    private let vignetteButton = CardButton(label: "Vignette")
+    private let grainButton = CardButton(label: "Grain")
+    private let blurButtons = ["Sans", "Rond", "Bande"].map { CardButton(label: $0 == "Sans" ? "Sans flou" : "Flou \($0.lowercased())", title: $0) }
+    private var formatButtons: [CardButton] = []
     private let previewFrame = UIView()
     private let previewView = PreviewView()
     private let blinkView = UIView()
     private let focusRing = UIView()
-    private let titleBox = UIStackView()
+    private let titleBox = UIView()
     private let titleLabel = UILabel()
     private let indexLabel = UILabel()
+    private let countdownBox = UIView()
+    private lazy var titleTop = titleBox.topAnchor.constraint(equalTo: previewFrame.topAnchor, constant: 14)
     private let countdownLabel = UILabel()
     private let permissionPanel = UIView()
+    private let permissionLabel = UILabel()
     private let permissionButton = UIButton(type: .system)
-    private let bottomPanel = PassThroughView()
+    private let zoomBar = ZoomBar()
+    private let pageBox = UIView()
+    private let tabs = ["Filtres", "Flou", "Effets", "Format"].map { TabButton(title: $0) }
+    private var pages: [UIView] = []
     private let blurRow = UIStackView()
     private let blurSlider = UISlider()
     private let filterScroll = UIScrollView()
     private let filterStrip = UIStackView()
     private var chips: [FilterChip] = []
-    private let galleryButton = RoundButton(symbol: "photo.on.rectangle",
-                                            label: "Voir la dernière photo. Appui long pour partager.", rounded: false)
-    private let switchButton = RoundButton(symbol: "arrow.triangle.2.circlepath", label: "Changer de caméra", rounded: true)
+    private let galleryButton = GalleryButton(label: "Voir la dernière photo. Appui long pour partager.")
+    private let switchButton = CardButton(label: "Changer de caméra", symbol: "arrow.triangle.2.circlepath")
     private let shutter = ShutterButton()
     private let screenFlash = UIView()
     private let toastLabel = PaddedLabel()
+
+    /// Dimensions des commandes, resserrées sur les petits écrans (iPhone SE).
+    private struct Metrics {
+        var page: CGFloat, pageGap: CGFloat, rowGap: CGFloat, shutter: CGFloat, button: CGFloat, bottom: CGFloat
+        static let regular = Metrics(page: 92, pageGap: 8, rowGap: 16, shutter: 76, button: 56, bottom: 20)
+        static let compact = Metrics(page: 88, pageGap: 4, rowGap: 10, shutter: 62, button: 52, bottom: 12)
+    }
+    private var pageHeight: NSLayoutConstraint!
+    private var pageGap: NSLayoutConstraint!
+    private var rowGap: NSLayoutConstraint!
+    private var rowBottom: NSLayoutConstraint!
+    private var shutterHeight: NSLayoutConstraint!
+    private var buttonSizes: [NSLayoutConstraint] = []
 
     override var prefersStatusBarHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
@@ -103,9 +130,16 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         buildFilterStrip()
         setupGestures()
         setupActions()
+        selectTab(0)
 
         metalLayer = previewView.metalLayer
         camera.onFrame = { [weak self] frame in self?.drawFrame(frame) }
+        camera.onState = { [weak self] state in self?.cameraChanged(state) }
+        pipeline.onShutterFree = { [weak self] in self?.busy = false }
+        pipeline.onSaved = { [weak self] jpeg, thumb in self?.photoSaved(jpeg, thumb) }
+        pipeline.onFailed = { [weak self] jpeg, thumb in self?.photoFailed(jpeg, thumb) }
+        pipeline.onBlocked = { [weak self] in self?.photosBlocked() }
+        pipeline.start()
 
         blurSlider.value = Float(blurIntensity)
         selectFilter(current, announce: false)
@@ -119,6 +153,8 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(appWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(openedFromControl), name: .openCamera, object: nil)
         center.addObserver(self, selector: #selector(subjectAreaChanged), name: .AVCaptureDeviceSubjectAreaDidChange, object: nil)
 
         // Boutons de volume = déclencheur (iOS 17.2 et plus).
@@ -133,7 +169,21 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         tracker.start()
+        covered = false
         checkCamera()
+        showWaitingMessages()
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        let room = view.bounds.height - view.safeAreaInsets.top - view.safeAreaInsets.bottom
+        let m = room < 700 ? Metrics.compact : Metrics.regular
+        pageHeight.constant = m.page
+        pageGap.constant = m.pageGap
+        rowGap.constant = m.rowGap
+        rowBottom.constant = -m.bottom
+        shutterHeight.constant = m.shutter
+        for c in buttonSizes { c.constant = m.button }
     }
 
     override func viewDidLayoutSubviews() {
@@ -147,14 +197,37 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     @objc private func appDidEnterBackground() {
+        AppActivity.shared.set(background: true)
         cancelCountdown()
-        camera.pause()
+        updateCameraRunning()
         tracker.stop()
     }
 
     @objc private func appWillEnterForeground() {
+        AppActivity.shared.set(background: false)
         tracker.start()
-        if cameraReady { camera.resume() } else { checkCamera() }
+        if cameraReady { updateCameraRunning() } else { checkCamera() }
+    }
+
+    @objc private func appDidBecomeActive() {
+        pipeline.resume()
+        showWaitingMessages()
+    }
+
+    /// Bouton du centre de contrôle : ferme la photo affichée pour montrer l'appareil photo. Un partage ou
+    /// une question restent ouverts : les fermer répondrait à la place de l'utilisateur.
+    @objc private func openedFromControl() {
+        guard let photo = presentedViewController as? PhotoViewController, photo.presentedViewController == nil else { return }
+        photo.dismiss(animated: false)
+    }
+
+    /// La caméra ne tourne que si l'aperçu est visible, mais n'est jamais coupée pendant une prise de vue.
+    private func updateCameraRunning() {
+        if !AppActivity.shared.isBackground, !covered {
+            if cameraReady { camera.resume() }
+        } else if !capturing {
+            camera.pause()
+        }
     }
 
     @objc private func subjectAreaChanged() {
@@ -164,68 +237,89 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     // MARK: - Construction de l'écran
 
     private func buildViews() {
-        topBar.axis = .horizontal
-        topBar.distribution = .fillEqually
-        for b in [flashButton, timerButton, vignetteButton, grainButton, blurButton, formatButton] { topBar.addArrangedSubview(b) }
-
-        previewFrame.backgroundColor = Palette.surface
+        previewFrame.backgroundColor = Palette.card
         previewFrame.clipsToBounds = true
+        previewFrame.layer.cornerRadius = 30
+        previewFrame.layer.cornerCurve = .continuous
 
         blinkView.backgroundColor = .black
         blinkView.alpha = 0
         blinkView.isUserInteractionEnabled = false
 
+        // Toujours blanc avec une ombre : lisible sur une image claire comme sur une image sombre.
         focusRing.frame = CGRect(x: 0, y: 0, width: 72, height: 72)
         focusRing.layer.cornerRadius = 36
-        focusRing.layer.borderWidth = 1.5
-        focusRing.layer.borderColor = Palette.accent.cgColor
+        focusRing.layer.borderWidth = 2
+        focusRing.layer.borderColor = UIColor.white.cgColor
+        focusRing.layer.shadowColor = UIColor.black.cgColor
+        focusRing.layer.shadowOpacity = 0.6
+        focusRing.layer.shadowRadius = 2
+        focusRing.layer.shadowOffset = .zero
         focusRing.alpha = 0
         focusRing.isUserInteractionEnabled = false
 
-        titleLabel.font = .serifItalic(40)
+        titleLabel.font = .systemFont(ofSize: 24, weight: .bold)
         titleLabel.textColor = Palette.ink
-        indexLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        indexLabel.textColor = Palette.accent
-        for l in [titleLabel, indexLabel] { shadow(l, radius: 7) }
-        titleBox.axis = .vertical
-        titleBox.alignment = .center
-        titleBox.spacing = 2
-        titleBox.addArrangedSubview(titleLabel)
-        titleBox.addArrangedSubview(indexLabel)
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.6
+        indexLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        indexLabel.textColor = Palette.inkDim
+        indexLabel.numberOfLines = 0
+        let titles = UIStackView(arrangedSubviews: [titleLabel, indexLabel])
+        titles.axis = .vertical
+        titles.spacing = 1
+        titles.translatesAutoresizingMaskIntoConstraints = false
+        titleBox.addSubview(titles)
+        titleBox.backgroundColor = Palette.card
+        titleBox.layer.cornerRadius = 18
+        titleBox.layer.cornerCurve = .continuous
         titleBox.alpha = 0
         titleBox.isUserInteractionEnabled = false
 
-        countdownLabel.font = .serif(120)
+        // En haut de l'image, près de l'objectif : le sujet reste visible.
+        countdownLabel.font = .monospacedDigitSystemFont(ofSize: 72, weight: .bold)
+        countdownLabel.textAlignment = .center
         countdownLabel.textColor = Palette.ink
-        countdownLabel.isHidden = true
-        shadow(countdownLabel, radius: 10)
+        countdownLabel.translatesAutoresizingMaskIntoConstraints = false
+        countdownBox.addSubview(countdownLabel)
+        countdownBox.backgroundColor = Palette.card
+        countdownBox.layer.cornerRadius = 22
+        countdownBox.layer.cornerCurve = .continuous
+        countdownBox.isHidden = true
+        countdownBox.isUserInteractionEnabled = false
 
         buildPermissionPanel()
 
-        for v in [previewView, blinkView, titleBox, countdownLabel, permissionPanel] {
+        for v in [previewView, blinkView, titleBox, countdownBox, permissionPanel] {
             v.translatesAutoresizingMaskIntoConstraints = false
             previewFrame.addSubview(v)
         }
         previewFrame.addSubview(focusRing)
 
-        // Bas de l'écran : curseur du flou, bande de filtres, déclencheur.
-        let scrim = ScrimView()
-        scrim.isUserInteractionEnabled = false
-        let content = UIStackView()
-        content.axis = .vertical
-        buildBlurRow()
+        // Sous l'image : le contenu de l'onglet ouvert, les onglets, puis le déclencheur.
         buildFilterScroll()
+        pages = [filterScroll, buildBlurPage(), buildEffectsPage(), buildFormatPage()]
+        for (i, page) in pages.enumerated() {
+            let margin: CGFloat = i == 0 ? 0 : 12
+            page.translatesAutoresizingMaskIntoConstraints = false
+            pageBox.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.topAnchor.constraint(equalTo: pageBox.topAnchor),
+                page.bottomAnchor.constraint(equalTo: pageBox.bottomAnchor),
+                page.leadingAnchor.constraint(equalTo: pageBox.leadingAnchor, constant: margin),
+                page.trailingAnchor.constraint(equalTo: pageBox.trailingAnchor, constant: -margin),
+            ])
+        }
+        let tabRow = UIStackView(arrangedSubviews: tabs)
+        tabRow.distribution = .fillEqually
         let controls = buildControls()
-        content.addArrangedSubview(blurRow)
-        content.addArrangedSubview(filterScroll)
-        content.addArrangedSubview(controls)
 
         screenFlash.backgroundColor = Palette.flash
         screenFlash.isHidden = true
 
         toastLabel.font = .systemFont(ofSize: 14, weight: .medium)
-        toastLabel.textColor = Palette.ink
-        toastLabel.backgroundColor = Palette.surface.withAlphaComponent(0.92)
+        toastLabel.textColor = Palette.bg
+        toastLabel.backgroundColor = Palette.ink
         toastLabel.layer.cornerRadius = 16
         toastLabel.clipsToBounds = true
         toastLabel.numberOfLines = 0
@@ -233,30 +327,22 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         toastLabel.alpha = 0
         toastLabel.isUserInteractionEnabled = false
 
-        for v in [scrim, content] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            bottomPanel.addSubview(v)
-        }
-        // L'aperçu est placé à la main (selon le format) ; la barre du haut passe par-dessus.
+        // L'aperçu et le zoom sont placés à la main (selon le format). Le zoom est hors de l'aperçu :
+        // deux touchers rapprochés ne doivent pas y changer de caméra.
         view.addSubview(previewFrame)
-        topScrim.isUserInteractionEnabled = false
-        for v in [topScrim, topBar, bottomPanel, toastLabel, screenFlash] {
+        view.addSubview(zoomBar)
+        for v in [pageBox, tabRow, controls, toastLabel, screenFlash] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
 
-        let safe = view.safeAreaLayoutGuide
+        let m = Metrics.regular
+        pageHeight = pageBox.heightAnchor.constraint(equalToConstant: m.page)
+        pageGap = tabRow.topAnchor.constraint(equalTo: pageBox.bottomAnchor, constant: m.pageGap)
+        rowGap = controls.topAnchor.constraint(equalTo: tabRow.bottomAnchor, constant: m.rowGap)
+        rowBottom = controls.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -m.bottom)
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: safe.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
-            topBar.heightAnchor.constraint(equalToConstant: 58),
-
-            topScrim.topAnchor.constraint(equalTo: view.topAnchor),
-            topScrim.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
-            topScrim.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topScrim.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
+            pageHeight, pageGap, rowGap, rowBottom,
             previewView.topAnchor.constraint(equalTo: previewFrame.topAnchor),
             previewView.bottomAnchor.constraint(equalTo: previewFrame.bottomAnchor),
             previewView.leadingAnchor.constraint(equalTo: previewFrame.leadingAnchor),
@@ -269,25 +355,30 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             permissionPanel.bottomAnchor.constraint(equalTo: previewFrame.bottomAnchor),
             permissionPanel.leadingAnchor.constraint(equalTo: previewFrame.leadingAnchor),
             permissionPanel.trailingAnchor.constraint(equalTo: previewFrame.trailingAnchor),
-            titleBox.centerXAnchor.constraint(equalTo: previewFrame.centerXAnchor),
-            titleBox.centerYAnchor.constraint(equalTo: previewFrame.centerYAnchor),
-            titleBox.widthAnchor.constraint(lessThanOrEqualTo: previewFrame.widthAnchor, constant: -32),
-            countdownLabel.centerXAnchor.constraint(equalTo: previewFrame.centerXAnchor),
-            countdownLabel.centerYAnchor.constraint(equalTo: previewFrame.centerYAnchor),
 
-            bottomPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            scrim.topAnchor.constraint(equalTo: bottomPanel.topAnchor),
-            scrim.bottomAnchor.constraint(equalTo: bottomPanel.bottomAnchor),
-            scrim.leadingAnchor.constraint(equalTo: bottomPanel.leadingAnchor),
-            scrim.trailingAnchor.constraint(equalTo: bottomPanel.trailingAnchor),
-            content.topAnchor.constraint(equalTo: bottomPanel.topAnchor, constant: 22),
-            content.leadingAnchor.constraint(equalTo: bottomPanel.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: bottomPanel.trailingAnchor),
-            content.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            titleTop,
+            titleBox.leadingAnchor.constraint(equalTo: previewFrame.leadingAnchor, constant: 14),
+            titleBox.trailingAnchor.constraint(lessThanOrEqualTo: previewFrame.trailingAnchor, constant: -14),
+            titles.topAnchor.constraint(equalTo: titleBox.topAnchor, constant: 9),
+            titles.bottomAnchor.constraint(equalTo: titleBox.bottomAnchor, constant: -10),
+            titles.leadingAnchor.constraint(equalTo: titleBox.leadingAnchor, constant: 16),
+            titles.trailingAnchor.constraint(equalTo: titleBox.trailingAnchor, constant: -16),
+            countdownBox.centerXAnchor.constraint(equalTo: previewFrame.centerXAnchor),
+            countdownBox.topAnchor.constraint(equalTo: previewFrame.topAnchor, constant: 12),
+            countdownBox.widthAnchor.constraint(equalTo: countdownLabel.widthAnchor, constant: 32),
+            countdownBox.heightAnchor.constraint(equalToConstant: 76),
+            countdownLabel.centerXAnchor.constraint(equalTo: countdownBox.centerXAnchor),
+            countdownLabel.centerYAnchor.constraint(equalTo: countdownBox.centerYAnchor),
 
-            toastLabel.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 16),
+            pageBox.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pageBox.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tabRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            tabRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            tabRow.heightAnchor.constraint(equalToConstant: 44),
+            controls.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            controls.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+
+            toastLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 22),
             toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             toastLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
 
@@ -299,17 +390,15 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func buildPermissionPanel() {
-        permissionPanel.backgroundColor = Palette.surface
+        permissionPanel.backgroundColor = Palette.card
         permissionPanel.isHidden = true
-        let message = UILabel()
-        message.text = "Pellicule a besoin de la caméra pour prendre des photos."
+        let message = permissionLabel
         message.font = .systemFont(ofSize: 16)
         message.textColor = Palette.ink
         message.numberOfLines = 0
         message.textAlignment = .center
-        permissionButton.setTitle("Autoriser la caméra", for: .normal)
         permissionButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        permissionButton.setTitleColor(Palette.bg, for: .normal)
+        permissionButton.setTitleColor(Palette.onAccent, for: .normal)
         permissionButton.backgroundColor = Palette.accent
         permissionButton.layer.cornerRadius = 22
         permissionButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 22, bottom: 0, right: 22)
@@ -327,11 +416,19 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         ])
     }
 
-    private func buildBlurRow() {
+    /// Rangée de boutons de même largeur, sur toute la hauteur disponible.
+    private func cardRow(_ buttons: [CardButton]) -> UIStackView {
+        let row = UIStackView(arrangedSubviews: buttons)
+        row.distribution = .fillEqually
+        row.spacing = 8
+        return row
+    }
+
+    private func buildBlurPage() -> UIView {
         func sliderLabel(_ text: String) -> UILabel {
             let l = UILabel()
             l.text = text
-            l.font = .systemFont(ofSize: 12, weight: .medium)
+            l.font = .systemFont(ofSize: 14, weight: .medium)
             l.textColor = Palette.inkDim
             l.isAccessibilityElement = false
             l.setContentHuggingPriority(.required, for: .horizontal)
@@ -339,19 +436,36 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         }
         blurSlider.minimumValue = 0
         blurSlider.maximumValue = 1
-        blurSlider.minimumTrackTintColor = Palette.accent
-        blurSlider.maximumTrackTintColor = Palette.inkDim
+        blurSlider.minimumTrackTintColor = Palette.ink
+        blurSlider.maximumTrackTintColor = Palette.inkDim.withAlphaComponent(0.45)
         blurSlider.thumbTintColor = Palette.accent
         blurSlider.accessibilityLabel = "Intensité du flou"
-        blurRow.axis = .horizontal
-        blurRow.alignment = .center
+        blurSlider.heightAnchor.constraint(equalToConstant: 44).isActive = true
         blurRow.spacing = 12
-        blurRow.isLayoutMarginsRelativeArrangement = true
-        blurRow.layoutMargins = UIEdgeInsets(top: 0, left: 20, bottom: 6, right: 20)
-        blurRow.addArrangedSubview(sliderLabel("Léger"))
-        blurRow.addArrangedSubview(blurSlider)
-        blurRow.addArrangedSubview(sliderLabel("Fort"))
-        blurRow.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        for v in [sliderLabel("Léger"), blurSlider, sliderLabel("Fort")] { blurRow.addArrangedSubview(v) }
+
+        for (i, b) in blurButtons.enumerated() {
+            b.tag = i
+            b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        }
+        let page = UIStackView(arrangedSubviews: [cardRow(blurButtons), blurRow])
+        page.axis = .vertical
+        page.distribution = .equalSpacing
+        return page
+    }
+
+    private func buildEffectsPage() -> UIView {
+        cardRow([vignetteButton, grainButton])
+    }
+
+    private func buildFormatPage() -> UIView {
+        let screen = UIScreen.main.bounds
+        formatButtons = FORMATS.enumerated().map { i, f in
+            let b = CardButton(label: "Format \(f.title)", title: f.label, ratio: f.ratio ?? screen.width / screen.height)
+            b.tag = i
+            return b
+        }
+        return cardRow(formatButtons)
     }
 
     private func buildFilterScroll() {
@@ -359,11 +473,10 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         filterScroll.alwaysBounceHorizontal = true
         filterStrip.axis = .horizontal
         filterStrip.isLayoutMarginsRelativeArrangement = true
-        filterStrip.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        filterStrip.layoutMargins = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
         filterStrip.translatesAutoresizingMaskIntoConstraints = false
         filterScroll.addSubview(filterStrip)
         NSLayoutConstraint.activate([
-            filterScroll.heightAnchor.constraint(equalToConstant: 102),
             filterStrip.topAnchor.constraint(equalTo: filterScroll.contentLayoutGuide.topAnchor),
             filterStrip.bottomAnchor.constraint(equalTo: filterScroll.contentLayoutGuide.bottomAnchor),
             filterStrip.leadingAnchor.constraint(equalTo: filterScroll.contentLayoutGuide.leadingAnchor),
@@ -373,22 +486,15 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func buildControls() -> UIView {
-        let row = UIView()
-        for v in [galleryButton, shutter, switchButton] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            row.addSubview(v)
+        let row = UIStackView(arrangedSubviews: [galleryButton, flashButton, shutter, timerButton, switchButton])
+        row.alignment = .center
+        row.distribution = .equalSpacing
+        for b in [galleryButton, flashButton, timerButton, switchButton] {
+            buttonSizes += [b.widthAnchor.constraint(equalToConstant: Metrics.regular.button),
+                            b.heightAnchor.constraint(equalToConstant: Metrics.regular.button)]
         }
-        NSLayoutConstraint.activate([
-            row.heightAnchor.constraint(equalToConstant: 100),
-            galleryButton.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 40),
-            galleryButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            shutter.centerXAnchor.constraint(equalTo: row.centerXAnchor),
-            shutter.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            shutter.widthAnchor.constraint(equalToConstant: 78),
-            shutter.heightAnchor.constraint(equalToConstant: 78),
-            switchButton.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -40),
-            switchButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-        ])
+        shutterHeight = shutter.heightAnchor.constraint(equalToConstant: Metrics.regular.shutter)
+        NSLayoutConstraint.activate(buttonSizes + [shutterHeight, shutter.widthAnchor.constraint(equalToConstant: 97)])
         return row
     }
 
@@ -424,13 +530,6 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         }
     }
 
-    private func shadow(_ view: UIView, radius: CGFloat) {
-        view.layer.shadowColor = UIColor.black.cgColor
-        view.layer.shadowOpacity = 0.6
-        view.layer.shadowRadius = radius
-        view.layer.shadowOffset = CGSize(width: 0, height: 2)
-    }
-
     // MARK: - Gestes et boutons
 
     private func setupGestures() {
@@ -458,8 +557,17 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         timerButton.addTarget(self, action: #selector(onTimer), for: .touchUpInside)
         vignetteButton.addTarget(self, action: #selector(onVignette), for: .touchUpInside)
         grainButton.addTarget(self, action: #selector(onGrain), for: .touchUpInside)
-        blurButton.addTarget(self, action: #selector(onBlur), for: .touchUpInside)
-        formatButton.addTarget(self, action: #selector(onFormat), for: .touchUpInside)
+        for b in blurButtons { b.addTarget(self, action: #selector(onBlur(_:)), for: .touchUpInside) }
+        for b in formatButtons { b.addTarget(self, action: #selector(onFormat(_:)), for: .touchUpInside) }
+        for (i, tab) in tabs.enumerated() {
+            tab.tag = i
+            tab.addTarget(self, action: #selector(onTab(_:)), for: .touchUpInside)
+        }
+        zoomBar.onSelect = { [weak self] zoom in
+            guard let self else { return }
+            self.camera.setZoom(zoom)
+            self.zoomBar.show(self.camera.zoom)
+        }
         blurSlider.addTarget(self, action: #selector(onBlurSlider), for: .valueChanged)
         blurSlider.addTarget(self, action: #selector(savePrefs), for: [.touchUpInside, .touchUpOutside, .touchCancel])
         shutter.addTarget(self, action: #selector(onShutter), for: .touchUpInside)
@@ -500,8 +608,20 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             pinchStart = camera.zoom
         case .changed:
             camera.setZoom(pinchStart * g.scale)
+            zoomBar.show(camera.zoom)
         default:
             break
+        }
+    }
+
+    @objc private func onTab(_ tab: TabButton) {
+        selectTab(tab.tag)
+    }
+
+    private func selectTab(_ index: Int) {
+        for (i, tab) in tabs.enumerated() {
+            tab.isOpen = i == index
+            pages[i].isHidden = i != index
         }
     }
 
@@ -529,12 +649,9 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         savePrefs()
     }
 
-    @objc private func onBlur() {
-        blurMode = BlurMode(rawValue: (blurMode.rawValue + 1) % 3) ?? .off
-        UIView.animate(withDuration: 0.2) {
-            self.updateBlurUi()
-            self.view.layoutIfNeeded()
-        }
+    @objc private func onBlur(_ button: CardButton) {
+        blurMode = BlurMode(rawValue: button.tag) ?? .off
+        updateBlurUi()
         switch blurMode {
         case .radial: announce("Flou rond", "Touche l’image : zone nette", hold: 2.2)
         case .band: announce("Flou bande", "Touche l’image : zone nette", hold: 2.2)
@@ -543,13 +660,13 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         savePrefs()
     }
 
-    @objc private func onFormat() {
-        format = (format + 1) % FORMATS.count
+    @objc private func onFormat(_ button: CardButton) {
+        format = button.tag
         updateFormatUi()
         UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState]) {
             self.layoutPreviewFrame()
         }
-        announce(FORMATS[format].title, "FORMAT")
+        announce(FORMATS[format].title, "Format")
         savePrefs()
     }
 
@@ -575,6 +692,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         let n = FILTERS.count
         current = ((index % n) + n) % n
         for (i, chip) in chips.enumerated() { chip.isChosen = i == current }
+        tabs[0].show(active: false, value: FILTERS[current].name)
         if didInitialScroll { scrollToChip(animated: true) }
         updateVignette(animated: true)
         if shouldAnnounce {
@@ -591,10 +709,10 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         filterScroll.setContentOffset(CGPoint(x: x, y: 0), animated: animated)
     }
 
-    /// Grand titre au centre de l'aperçu, qui s'efface tout seul.
+    /// Étiquette en haut de l'aperçu, qui s'efface toute seule.
     private func announce(_ title: String, _ subtitle: String, hold: TimeInterval = 0.7) {
         titleLabel.text = title
-        indexLabel.attributedText = NSAttributedString(string: subtitle, attributes: [.kern: 2.4])
+        indexLabel.text = subtitle
         announceToken += 1
         let token = announceToken
         titleBox.layer.removeAllAnimations()
@@ -617,7 +735,10 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func updateVignette(animated: Bool) {
+        vignetteButton.show(symbol: "camera.aperture", title: "Vignette", detail: vignetteOn ? "Activée" : "Désactivée")
+        vignetteButton.accessibilityValue = vignetteOn ? "Activée" : "Désactivée"
         vignetteButton.isOn = vignetteOn
+        updateEffectsTab()
         let target = effectiveVignette
         vignetteTween.cancel()
         guard animated, abs(target - shownVignette) > 0.001 else {
@@ -633,16 +754,23 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func updateGrainUi() {
+        grainButton.show(symbol: "aqi.medium", title: "Grain", detail: grainOn ? "Activé" : "Désactivé")
+        grainButton.accessibilityValue = grainOn ? "Activé" : "Désactivé"
         grainButton.isOn = grainOn
+        updateEffectsTab()
         pushLook()
     }
 
+    private func updateEffectsTab() {
+        let names = [vignetteOn ? "Vignette" : nil, grainOn ? "Grain" : nil].compactMap { $0 }
+        tabs[2].show(active: !names.isEmpty, value: names.isEmpty ? "Aucun" : names.joined(separator: ", "))
+    }
+
     private func updateBlurUi() {
-        let titles = ["Flou", "Flou rond", "Flou bande"]
-        blurButton.set(symbol: "scope", title: titles[blurMode.rawValue])
-        blurButton.isOn = blurMode != .off
-        blurRow.isHidden = blurMode == .off
-        blurRow.alpha = blurMode == .off ? 0 : 1
+        for (i, b) in blurButtons.enumerated() { b.isOn = i == blurMode.rawValue }
+        blurSlider.isEnabled = blurMode != .off
+        blurRow.alpha = blurMode == .off ? 0.4 : 1
+        tabs[1].show(active: blurMode != .off, value: blurButtons[blurMode.rawValue].accessibilityLabel)
         if blurMode == .off {
             focusTween.cancel()
             drawnFocus = focusTarget
@@ -652,37 +780,30 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func updateFormatUi() {
-        let f = FORMATS[format]
-        formatButton.set(symbol: "aspectratio", title: f.label)
-        formatButton.accessibilityLabel = "Format de la photo : \(f.title)"
-        formatButton.isOn = format != 0
+        for (i, b) in formatButtons.enumerated() { b.isOn = i == format }
+        tabs[3].show(active: format != 0, value: FORMATS[format].title)
     }
 
     /**
-     Taille et place de l'aperçu selon le format : sous la barre du haut si la place suffit,
-     sinon remonté jusqu'en haut de l'écran ; le plein écran occupe tout l'écran.
+     Taille et place de l'aperçu selon le format : le plus grand possible dans l'espace libre
+     au-dessus des commandes, sans jamais passer dessous.
      */
     private func layoutPreviewFrame() {
         let b = view.bounds
         guard b.width > 0, b.height > 0 else { return }
-        var frame = b
-        if let ratio = FORMATS[format].ratio {
-            var w = b.width
-            var h = (w / ratio).rounded()
-            let bar = topBar.frame.maxY
-            var top = bar + h <= b.height ? bar : max(0, b.height - h)
-            if h > b.height {
-                h = b.height
-                w = (h * ratio).rounded()
-                top = 0
-            }
-            frame = CGRect(x: ((b.width - w) / 2).rounded(), y: top, width: w, height: h)
-        }
+        let margin: CGFloat = 12
+        let top = max(view.safeAreaInsets.top, margin)
+        let area = CGRect(x: margin, y: top, width: b.width - 2 * margin, height: pageBox.frame.minY - margin - top)
+        guard area.height > 0 else { return }
+        let aspect = FORMATS[format].ratio ?? b.width / b.height
+        let w = min(area.width, area.height * aspect).rounded()
+        let h = (w / aspect).rounded()
+        let frame = CGRect(x: (area.midX - w / 2).rounded(), y: (area.midY - h / 2).rounded(), width: w, height: h)
         if previewFrame.frame != frame {
             previewFrame.frame = frame
             previewFrame.layoutIfNeeded()
         }
-        let aspect = frame.width / frame.height
+        zoomBar.frame.origin = CGPoint(x: frame.minX + 14, y: frame.maxY - 14 - ZoomBar.size.height)
         if abs(aspect - previewAspect) > 0.0001 {
             previewAspect = aspect
             pushLook()
@@ -690,13 +811,16 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func updateFlashUi() {
-        flashButton.set(symbol: flashMode.symbol, title: flashMode.title)
+        flashButton.show(symbol: flashMode.symbol, title: nil, detail: flashMode.short)
+        flashButton.accessibilityValue = flashMode.title
         flashButton.isOn = flashMode != .off
     }
 
     private func updateTimerUi() {
-        timerButton.set(symbol: "timer", title: timerSeconds == 0 ? "Minuteur" : "\(timerSeconds) s")
-        timerButton.isOn = timerSeconds > 0
+        let on = timerSeconds > 0
+        timerButton.show(symbol: on ? nil : "timer", title: on ? "\(timerSeconds) s" : nil)
+        timerButton.accessibilityValue = on ? "\(timerSeconds) secondes" : "Désactivé"
+        timerButton.isOn = on
     }
 
     /// Transmet les réglages affichés au fil de l'aperçu.
@@ -768,6 +892,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     // MARK: - Aperçu en direct (fil de la caméra)
 
     private func drawFrame(_ frame: CIImage) {
+        guard !AppActivity.shared.isBackground else { return }   // Processeur graphique interdit.
         let size = metalLayer.drawableSize
         guard size.width > 0, size.height > 0 else { return }
         let base = Look.crop(frame, aspect: size.width / size.height)
@@ -803,20 +928,36 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private func checkCamera() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            permissionPanel.isHidden = true
             startCamera()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { _ in
                 DispatchQueue.main.async { self.checkCamera() }
             }
         default:
-            permissionPanel.isHidden = false
+            showPanel("Pellicule a besoin de la caméra pour prendre des photos.", button: "Autoriser la caméra")
         }
+    }
+
+    /// Message à la place de l'aperçu : autorisation manquante, caméra interrompue ou en panne.
+    private func showPanel(_ message: String, button: String? = nil) {
+        cancelCountdown()
+        let changed = permissionPanel.isHidden || permissionLabel.text != message
+        permissionLabel.text = message
+        permissionButton.setTitle(button, for: .normal)
+        permissionButton.isHidden = button == nil
+        permissionPanel.isHidden = false
+        zoomBar.isHidden = true
+        if changed { UIAccessibility.post(notification: .announcement, argument: message) }
+    }
+
+    private func hidePanel() {
+        permissionPanel.isHidden = true
+        zoomBar.isHidden = countdownTimer != nil
     }
 
     private func startCamera() {
         if cameraReady {
-            camera.resume()
+            updateCameraRunning()
             return
         }
         guard !cameraStarting else { return }
@@ -825,24 +966,45 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             guard let self else { return }
             self.cameraStarting = false
             self.cameraReady = ok
-            if !ok { self.toast("Impossible d’ouvrir la caméra.") }
+            if ok {
+                self.hidePanel()
+                self.updateCameraRunning()
+            } else {
+                self.showPanel("Impossible d’ouvrir la caméra.", button: "Réessayer")
+            }
+        }
+    }
+
+    private func cameraChanged(_ state: Camera.State) {
+        guard cameraReady else { return }
+        switch state {
+        case .running: hidePanel()
+        case .interrupted(let message): showPanel(message)
+        case .restarting: showPanel("La caméra s’est arrêtée. Relance en cours…")
+        case .failed: showPanel("La caméra ne répond plus.", button: "Relancer la caméra")
         }
     }
 
     @objc private func onPermissionButton() {
-        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
-            checkCamera()
-        } else if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized, .notDetermined: checkCamera()
+        default: openSettings()
         }
     }
 
+    private func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+    }
+
     @objc private func switchCamera() {
-        guard cameraReady, !busy else { return }
-        UIView.animate(withDuration: 0.26) {
-            self.switchButton.imageView.transform = self.switchButton.imageView.transform.rotated(by: .pi)
+        guard cameraReady, !busy, !switching else { return }
+        switching = true
+        UIView.transition(with: switchButton, duration: 0.26, options: [.transitionFlipFromLeft, .allowUserInteraction], animations: {})
+        camera.switchCamera { [weak self] _ in
+            guard let self else { return }
+            self.switching = false
+            self.zoomBar.show(self.camera.zoom)   // Chaque caméra garde son propre zoom.
         }
-        camera.switchCamera { _ in }
     }
 
     // MARK: - Prise de vue
@@ -852,29 +1014,35 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             cancelCountdown()
             return
         }
-        guard cameraReady, !busy else { return }
+        // Rien ne se déclenche derrière une photo ouverte, un message ou un aperçu arrêté.
+        guard cameraReady, !busy, !switching, permissionPanel.isHidden, presentedViewController == nil else { return }
+        guard !pipeline.isFull else { return showBlockedPhotos() }
         if timerSeconds > 0 { startCountdown() } else { capture() }
     }
 
     private func startCountdown() {
         countdownLeft = timerSeconds
         shutter.isArmed = true
+        zoomBar.isHidden = true
+        titleTop.constant = 96   // L'étiquette passe sous le décompte.
         countdownTick()
-        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.countdownTick()
-        }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.countdownTick() }
+        RunLoop.main.add(timer, forMode: .common)   // Continue pendant le défilement des filtres.
+        countdownTimer = timer
     }
 
     private func countdownTick() {
         if countdownLeft <= 0 {
+            if switching { return }   // La caméra change : on déclenche au battement suivant.
             cancelCountdown()
             capture()
             return
         }
         countdownLabel.text = "\(countdownLeft)"
-        countdownLabel.isHidden = false
+        UIAccessibility.post(notification: .announcement, argument: "\(countdownLeft)")
+        countdownBox.isHidden = false
         countdownLabel.alpha = 0.3
-        countdownLabel.transform = CGAffineTransform(scaleX: 1.5, y: 1.5)
+        countdownLabel.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
         UIView.animate(withDuration: 0.3) {
             self.countdownLabel.alpha = 1
             self.countdownLabel.transform = .identity
@@ -886,41 +1054,48 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         countdownTimer?.invalidate()
         countdownTimer = nil
         countdownLeft = 0
-        countdownLabel.isHidden = true
+        countdownBox.isHidden = true
+        titleTop.constant = 14
         shutter.isArmed = false
+        zoomBar.isHidden = !permissionPanel.isHidden
     }
 
     private func capture() {
-        guard cameraReady, !busy else { return }
+        guard cameraReady, !busy, !switching else { return }
         busy = true
+        capturing = true
+        pipeline.hold()
         let settings = photoSettings()
         let orientation = tracker.orientation
-        let front = camera.isFront
-        let screenFlashOn = front && flashMode != .off
-        let flash: AVCaptureDevice.FlashMode = front ? .off : flashMode.device
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
+        guard camera.isFront else {
+            return shoot(flash: flashMode.device, screenFlash: false, settings, orientation)
+        }
+        switch flashMode {
+        case .off: shoot(flash: .off, screenFlash: false, settings, orientation)
+        case .on: shoot(flash: .off, screenFlash: true, settings, orientation)
+        case .auto:
+            camera.checkDarkness { [weak self] dark in self?.shoot(flash: .off, screenFlash: dark, settings, orientation) }
+        }
+    }
+
+    private func shoot(flash: AVCaptureDevice.FlashMode, screenFlash: Bool, _ settings: LookSettings, _ orientation: CGImagePropertyOrientation) {
+        let pipeline = self.pipeline
+        var ended = false   // Fil principal.
         let take = { [weak self] in
-            guard let self else { return }
-            self.blink()
-            self.camera.capture(flash: flash) { [weak self] data in
+            self?.blink()
+            self?.camera.capture(flash: flash) { data in
+                // Mise de côté sur disque avant toute autre chose.
+                if let data { pipeline.add(data, settings: settings, orientation: orientation) }
                 DispatchQueue.main.async {
-                    if screenFlashOn { self?.hideScreenFlash() }
-                }
-                guard let data else {
-                    DispatchQueue.main.async {
-                        self?.busy = false
-                        self?.toast("La photo n’a pas pu être prise. Réessaie.")
-                    }
-                    return
-                }
-                self?.photoQueue.async {
-                    let result = Renderer.shared.renderPhoto(data, settings, orientation: orientation)
-                    DispatchQueue.main.async { self?.photoReady(result) }
+                    guard !ended else { return }
+                    ended = true
+                    self?.captureEnded(ok: data != nil, screenFlash: screenFlash)
                 }
             }
         }
-        if screenFlashOn {
+        if screenFlash {
             showScreenFlash()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: take)
         } else {
@@ -928,23 +1103,142 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         }
     }
 
-    private func photoReady(_ result: (jpeg: Data, thumb: CGImage?)?) {
-        busy = false
-        guard let result else {
+    private func captureEnded(ok: Bool, screenFlash: Bool) {
+        if screenFlash { hideScreenFlash() }
+        capturing = false
+        updateCameraRunning()
+        if !ok {
+            busy = false
             toast("La photo n’a pas pu être prise. Réessaie.")
-            return
         }
-        lastPhoto = result.jpeg
-        if let thumb = result.thumb {
-            galleryButton.showPhoto(UIImage(cgImage: thumb))
+        pipeline.releaseAfterFiles()
+    }
+
+    private func photoSaved(_ jpeg: Data, _ thumb: CGImage?) {
+        showThumbnail(jpeg, thumb)
+        galleryButton.waiting = pipeline.blocked.count
+    }
+
+    /// La photo est gardée : la miniature la montre avec un repère. Le message vient de `photosBlocked`.
+    private func photoFailed(_ jpeg: Data?, _ thumb: CGImage?) {
+        showThumbnail(jpeg, thumb)
+        galleryButton.waiting = pipeline.blocked.count
+    }
+
+    private func photosBlocked() {
+        if failureShown {
+            let n = pipeline.blocked.count
+            toast(n == 1 ? "Photo gardée, pas encore enregistrée." : "\(n) photos gardées, pas encore enregistrées.")
+        } else {
+            showBlockedPhotos()
         }
+    }
+
+    private func showThumbnail(_ jpeg: Data?, _ thumb: CGImage?) {
+        if let jpeg { lastPhoto = jpeg }
+        if let thumb { galleryButton.showPhoto(UIImage(cgImage: thumb)) }
         galleryButton.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
         UIView.animate(withDuration: 0.4, delay: 0, usingSpringWithDamping: 0.55, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
             self.galleryButton.transform = .identity
         }
-        PhotoSaver.save(result.jpeg) { [weak self] ok in
-            if !ok { self?.toast("Impossible d’enregistrer la photo. Autorise l’ajout de photos dans Réglages › Pellicule.") }
+    }
+
+    // MARK: - Photos pas encore enregistrées
+
+    private func showWaitingMessages() {
+        if let text = toastWaiting {
+            toastWaiting = nil
+            toast(text)
         }
+        if failureWaiting { showBlockedPhotos() }
+    }
+
+    private func showBlockedPhotos() {
+        let blocked = pipeline.blocked
+        // D'abord les photos en échec ; celles qui sont peut-être déjà enregistrées, une par une.
+        let failed = blocked.filter { $0.failure != .uncertain }
+        guard let job = failed.last ?? blocked.first, let cause = job.failure else {
+            failureWaiting = false
+            if pipeline.isFull { toast("Trop de photos en attente. Laisse Pellicule finir de les enregistrer.") }
+            return
+        }
+        guard presentedViewController == nil, view.window != nil, !AppActivity.shared.isBackground else {
+            failureWaiting = true
+            return
+        }
+        failureWaiting = false
+        failureShown = true
+        cancelCountdown()
+
+        let count = cause == .uncertain ? 1 : failed.count
+        let title: String
+        if cause == .uncertain {
+            title = "Photo peut-être déjà enregistrée"
+        } else {
+            title = count == 1 ? "Photo non enregistrée" : "\(count) photos non enregistrées"
+        }
+        // Photos que le disque n'a pas pu recevoir : perdues si l'app se ferme, et iOS la ferme quand une autorisation change.
+        let fragile = failed.filter { $0.memory != nil }
+        var message = cause == .denied && !fragile.isEmpty ? "Pellicule n’a pas le droit d’ajouter des photos." : cause.message
+        if !fragile.isEmpty {
+            message += fragile.count == 1
+                ? "\n\nFaute de place, une photo n’a pas pu être mise de côté. Partage-la pour la garder ailleurs"
+                : "\n\nFaute de place, \(fragile.count) photos n’ont pas pu être mises de côté. Partage-les pour les garder ailleurs"
+            message += cause == .denied ? " avant de fermer Pellicule ou de changer l’autorisation." : " avant de fermer Pellicule."
+        } else if cause != .uncertain {
+            message += count == 1 ? "\n\nPellicule la garde en attendant." : "\n\nPellicule les garde en attendant."
+        }
+        if pipeline.isFull { message += "\n\nIl y a trop de photos en attente pour en prendre d’autres." }
+
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        func add(_ title: String, _ style: UIAlertAction.Style = .default, _ action: @escaping () -> Void) {
+            alert.addAction(UIAlertAction(title: title, style: style) { _ in action() })
+        }
+        if cause == .uncertain {
+            add("Enregistrer à nouveau") { self.pipeline.saveAgain(job); self.nextBlockedPhoto() }
+            add("Elle y est déjà") { self.pipeline.discard([job]); self.nextBlockedPhoto() }
+        } else {
+            if !fragile.isEmpty {
+                add(fragile.count == 1 ? "Partager la photo" : "Partager les \(fragile.count) photos") { self.shareWaiting(fragile) }
+            } else if cause == .denied {
+                add("Ouvrir Réglages") { self.openSettings() }
+            }
+            add("Réessayer") { self.failureShown = false; self.pipeline.retry() }
+        }
+        add("Voir la photo") { self.pipeline.preview(job) { data in if let data { self.showPhoto(data) } } }
+        if cause != .uncertain {
+            add(count == 1 ? "Supprimer la photo" : "Supprimer les \(count) photos", .destructive) { self.confirmDiscard(failed) }
+        }
+        add("Plus tard", .cancel) {}
+        present(alert, animated: true)
+    }
+
+    /// Les photos restent en attente après le partage : seul l'utilisateur sait s'il les a gardées.
+    private func shareWaiting(_ jobs: [PhotoJob]) {
+        pipeline.previews(jobs) { photos in
+            guard self.presentedViewController == nil else { return }
+            self.cover()
+            PhotoSaver.share(photos, from: self, source: self.galleryButton) { [weak self] in self?.uncover() }
+        }
+    }
+
+    private func nextBlockedPhoto() {
+        galleryButton.waiting = pipeline.blocked.count
+        if !pipeline.blocked.isEmpty { DispatchQueue.main.async { self.showBlockedPhotos() } }
+    }
+
+    private func confirmDiscard(_ jobs: [PhotoJob]) {
+        let alert = UIAlertController(title: jobs.count == 1 ? "Supprimer cette photo ?" : "Supprimer ces \(jobs.count) photos ?",
+                                      message: "Elles ne sont pas dans Photos et seront perdues.", preferredStyle: .alert)
+        if jobs.count == 1 { alert.message = "Elle n’est pas dans Photos et sera perdue." }
+        alert.addAction(UIAlertAction(title: "Supprimer", style: .destructive) { _ in
+            self.pipeline.discard(jobs)
+            self.lastPhoto = nil
+            self.galleryButton.showIcon()
+            self.nextBlockedPhoto()
+        })
+        alert.addAction(UIAlertAction(title: "Annuler", style: .cancel))
+        present(alert, animated: true)
     }
 
     private func blink() {
@@ -976,8 +1270,9 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     // MARK: - Galerie et partage
 
     @objc private func openLastPhoto() {
+        guard pipeline.blocked.isEmpty else { return showBlockedPhotos() }
         if let jpeg = lastPhoto {
-            present(PhotoViewController(jpeg: jpeg), animated: true)
+            showPhoto(jpeg)
         } else if let url = URL(string: "photos-redirect://") {
             UIApplication.shared.open(url) { [weak self] ok in
                 if !ok { self?.toast("Prends d’abord une photo.") }
@@ -985,17 +1280,40 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         }
     }
 
+    private func showPhoto(_ jpeg: Data) {
+        cover()
+        present(PhotoViewController(jpeg: jpeg), animated: true)
+    }
+
+    /// L'aperçu va être caché : plus de minuteur, et la caméra se repose. Fin dans `viewDidAppear` ou `uncover`.
+    private func cover() {
+        cancelCountdown()
+        covered = true
+        updateCameraRunning()
+    }
+
+    private func uncover() {
+        covered = false
+        updateCameraRunning()
+    }
+
     @objc private func onGalleryLongPress(_ g: UILongPressGestureRecognizer) {
-        guard g.state == .began else { return }
+        guard g.state == .began, presentedViewController == nil else { return }
         guard let jpeg = lastPhoto else {
             toast("Prends d’abord une photo.")
             return
         }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        PhotoSaver.share(jpeg, from: self, source: galleryButton)
+        cover()
+        PhotoSaver.share([jpeg], from: self, source: galleryButton) { [weak self] in self?.uncover() }
     }
 
     private func toast(_ text: String) {
+        guard !AppActivity.shared.isBackground else {
+            toastWaiting = text   // Montré au retour.
+            return
+        }
+        UIAccessibility.post(notification: .announcement, argument: text)
         toastLabel.text = text
         toastLabel.layer.removeAllAnimations()
         toastLabel.alpha = 0
@@ -1032,14 +1350,6 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 }
 
-/// Laisse passer les touchers qui tombent sur le fond (le dégradé au-dessus de l'aperçu).
-final class PassThroughView: UIView {
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let hit = super.hitTest(point, with: event)
-        return hit === self ? nil : hit
-    }
-}
-
 /// Étiquette avec marges intérieures (messages temporaires).
 final class PaddedLabel: UILabel {
     private let insets = UIEdgeInsets(top: 9, left: 16, bottom: 9, right: 16)
@@ -1057,18 +1367,4 @@ final class PaddedLabel: UILabel {
         let r = super.textRect(forBounds: bounds.inset(by: insets), limitedToNumberOfLines: n)
         return r.inset(by: UIEdgeInsets(top: -insets.top, left: -insets.left, bottom: -insets.bottom, right: -insets.right))
     }
-}
-
-/// Dégradé vertical (fond de la barre du haut, lisible quand l'aperçu passe dessous).
-final class GradientView: UIView {
-    override class var layerClass: AnyClass { CAGradientLayer.self }
-
-    init(colors: [UIColor], locations: [NSNumber]) {
-        super.init(frame: .zero)
-        let g = layer as! CAGradientLayer
-        g.colors = colors.map(\.cgColor)
-        g.locations = locations
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
 }

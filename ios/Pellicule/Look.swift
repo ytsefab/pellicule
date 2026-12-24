@@ -2,14 +2,14 @@ import CoreGraphics
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
-enum BlurMode: Int {
+enum BlurMode: Int, Codable {
     case off = 0
     case radial = 1
     case band = 2
 }
 
 /// Tout ce qui définit le rendu d'une image : partagé entre l'aperçu en direct et la photo finale.
-struct LookSettings {
+struct LookSettings: Codable {
     var matrix: ColorMatrix = .identity
     var vignette: CGFloat = 0
     var grain = false

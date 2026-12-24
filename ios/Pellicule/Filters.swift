@@ -5,7 +5,7 @@ import CoreImage
  (R, G, B, A) à partir de R, G, B, A, plus un décalage sur l'échelle 0–255. Elle est appliquée sur les
  valeurs sRGB (non linéaires), comme sur Android, pour que les filtres aient exactement le même rendu.
  */
-struct ColorMatrix {
+struct ColorMatrix: Codable {
     var m: [CGFloat]
 
     static let identity = ColorMatrix(m: [

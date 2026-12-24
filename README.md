@@ -9,8 +9,10 @@ Appareil photo Android avec filtres en direct, dans l'esprit de Retrica.
   curseur Léger / Fort.
 - Vignette et grain de film, minuteur 3 s / 10 s, flash (flash écran pour les selfies)
 - Toucher pour faire la mise au point, pincer pour zoomer, double toucher pour changer de caméra
-- Les boutons de volume déclenchent aussi la photo
-- Photos enregistrées dans la galerie, album **Pellicule**. Appui long sur la miniature pour partager.
+- Les boutons de volume déclenchent aussi la photo (sur iPhone, à partir d'iOS 17.2)
+- Sur iPhone, à partir d'iOS 18 : bouton **Pellicule** à ajouter au centre de contrôle, pour ouvrir l'app d'un geste
+- Photos enregistrées dans la galerie : album **Pellicule** sur Android, avec toutes les autres photos sur
+  iPhone (sans album : l'app a seulement le droit d'ajouter des photos). Appui long sur la miniature pour partager.
 
 Android 8.0 ou plus récent. Aucune pub, aucun compte, rien n'est envoyé sur Internet.
 
