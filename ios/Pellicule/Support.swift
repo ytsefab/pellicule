@@ -1,3 +1,4 @@
+import CoreImage
 import CoreMotion
 import ImageIO
 import UIKit
@@ -34,6 +35,21 @@ extension UIColor {
 final class SharedLook {
     private let lock = NSLock()
     private var value = LookSettings()
+    private var under: CIImage?
+
+    /// Première prise d'une double exposition, montrée sous l'image de la caméra.
+    var ghost: CIImage? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return under
+        }
+        set {
+            lock.lock()
+            under = newValue
+            lock.unlock()
+        }
+    }
 
     func get() -> LookSettings {
         lock.lock()
@@ -89,7 +105,10 @@ func decelerate(_ x: CGFloat, _ factor: CGFloat) -> CGFloat {
  */
 final class OrientationTracker {
     private let motion = CMMotionManager()
-    private(set) var orientation: CGImagePropertyOrientation = .up
+    private(set) var orientation: CGImagePropertyOrientation = .up {
+        didSet { if orientation != oldValue { onChange?() } }
+    }
+    var onChange: (() -> Void)?
 
     func start() {
         guard motion.isAccelerometerAvailable, !motion.isAccelerometerActive else { return }

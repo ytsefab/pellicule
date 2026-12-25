@@ -86,7 +86,10 @@ final class Camera: NSObject {
             self.wantsRunning = true
             let ok = self.configure(position: position)
             self.applyZoom()
-            if ok, !self.session.isRunning { self.session.startRunning() }
+            if ok, !self.session.isRunning {
+                self.session.startRunning()
+                self.applyZoom(again: true)   // Au cas où le démarrage aurait remis le zoom à zéro.
+            }
             self.publish { completion(ok) }
         }
     }
@@ -229,6 +232,10 @@ final class Camera: NSObject {
             // Sans cela, iOS remplacerait de lui-même l'objectif choisi, de près ou en basse lumière.
             if device.primaryConstituentDeviceSwitchingBehavior != .unsupported {
                 device.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [])
+                // Avant iOS 27, l'objectif ne peut pas être verrouillé (voir `lock`) : on lui retire ses remplaçants.
+                if #available(iOS 27.0, *), device.isPrimaryConstituentDeviceSwitchingBehaviorLockedWithDeviceSupported {} else {
+                    device.fallbackPrimaryConstituentDevices = []
+                }
             }
             device.unlockForConfiguration()
         }
@@ -294,7 +301,7 @@ final class Camera: NSObject {
         if changed { setFocus(device, point: CGPoint(x: 0.5, y: 0.5), mode: .continuousAutoFocus) }
     }
 
-    /// Garde l'objectif choisi. Avant iOS 27, ce n'est pas possible : si la scène est trop sombre ou trop proche au
+    /// Garde l'objectif choisi. Avant iOS 27, ce n'est pas garanti : si la scène est trop sombre ou trop proche au
     /// passage de 0,5× à 1×, iOS peut garder un moment l'ultra grand-angle, recadré.
     private func lock(_ device: AVCaptureDevice, to index: Int) {
         guard #available(iOS 27.0, *), device.isPrimaryConstituentDeviceSwitchingBehaviorLockedWithDeviceSupported,

@@ -17,6 +17,12 @@ struct ColorMatrix: Codable {
 
     var isIdentity: Bool { m == ColorMatrix.identity.m }
 
+    /// Une partie seulement de l'effet : 0 = image d'origine, 1 = la matrice telle quelle.
+    func partial(_ amount: CGFloat) -> ColorMatrix {
+        if amount >= 1 { return self }
+        return ColorMatrix(m: zip(ColorMatrix.identity.m, m).map { $0 + ($1 - $0) * max(0, amount) })
+    }
+
     /// Applique `self`, puis `next`.
     func then(_ next: ColorMatrix) -> ColorMatrix {
         let a = next.m

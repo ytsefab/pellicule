@@ -21,6 +21,50 @@ struct LookSettings: Codable {
     var spread: CGFloat = 1
     /// Format de l'image : largeur / hauteur en portrait (0,75 pour 4:3).
     var aspect: CGFloat = 0.75
+
+    // Depuis la 1.5. Les intensités vont de 0 (éteint) à 1.
+    /// 1 = le grain d'origine.
+    var grainAmount: CGFloat = 1
+    var halo: CGFloat = 0
+    var leak: CGFloat = 0
+    var dust: CGFloat = 0
+    var fringe: CGFloat = 0
+    /// Date de la prise de vue, déjà écrite : elle ne change pas si le rendu est refait un autre jour.
+    var stamp: String?
+    var frame = FrameStyle.none
+    /// Tirage de la fuite et des poussières : celui de l'aperçu, gardé avec la photo.
+    var seed: UInt32 = 0
+    /// Sens dans lequel la photo sera vue (`CGImagePropertyOrientation`), pour la date et le cadre.
+    var orientation: UInt32 = 1
+}
+
+extension LookSettings {
+    /// Lit les réglages d'une photo en attente. Un champ absent ou inconnu prend sa valeur par défaut sans perdre
+    /// les autres : une photo laissée par une version plus ancienne garde son filtre.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        func read<T: Decodable>(_ key: CodingKeys, _ value: inout T) {
+            if let v = try? c.decode(T.self, forKey: key) { value = v }
+        }
+        read(.matrix, &matrix)
+        read(.vignette, &vignette)
+        read(.grain, &grain)
+        read(.blur, &blur)
+        read(.blurIntensity, &blurIntensity)
+        read(.focus, &focus)
+        read(.spread, &spread)
+        read(.aspect, &aspect)
+        read(.grainAmount, &grainAmount)
+        read(.halo, &halo)
+        read(.leak, &leak)
+        read(.dust, &dust)
+        read(.fringe, &fringe)
+        stamp = try? c.decode(String.self, forKey: .stamp)
+        read(.frame, &frame)
+        read(.seed, &seed)
+        read(.orientation, &orientation)
+    }
 }
 
 /// Formats d'image. `ratio` = largeur / hauteur en portrait ; nil = plein écran (format de l'écran).
@@ -40,7 +84,7 @@ let FORMATS: [PhotoFormat] = [
 ]
 
 /**
- Rendu Pellicule avec Core Image : filtre, flou artistique, vignettage, grain.
+ Rendu Pellicule avec Core Image : filtre, flou artistique, vignettage, grain, et les effets d'`Effects.swift`.
  Toutes les tailles sont relatives à l'image : l'aperçu et la photo en pleine résolution ont le même rendu.
  */
 enum Look {
@@ -67,9 +111,13 @@ enum Look {
         let extent = input.extent
         var img = s.matrix.apply(to: input)
         if s.blur != .off { img = blur(img, s, extent) }
+        if s.fringe > 0.001 { img = fringe(img, extent, s.fringe) }
+        if s.halo > 0.001 { img = halo(img, extent, s.halo) }
         if s.vignette > 0.001 { img = vignette(img, extent, s.vignette) }
-        if s.grain { img = grain(img, extent, grainOffset) }
-        return img.cropped(to: extent)
+        if s.leak > 0.001 { img = leak(img, extent, s.leak, seed: s.seed) }
+        if s.grain { img = grain(img, extent, grainOffset, s.grainAmount) }
+        if s.dust > 0.001 { img = dust(img, extent, s.dust, seed: s.seed) }
+        return finish(img.cropped(to: extent), s)
     }
 
     /// Recadre au centre au format `aspect` (largeur / hauteur) et ramène l'origine en (0, 0).
@@ -82,6 +130,30 @@ enum Look {
         let y = (e.minY + (e.height - h) / 2).rounded()
         return image.cropped(to: CGRect(x: x, y: y, width: w, height: h))
             .transformed(by: CGAffineTransform(translationX: -x, y: -y))
+    }
+
+    // MARK: - Double exposition
+
+    private static let linearSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+
+    /**
+     Deux prises sur la même image, chacune pour moitié de la lumière, comme un film exposé deux fois.
+     Se fait avant le filtre et les effets, qui ne passent donc qu'une fois. La première prend le cadrage de la
+     seconde : même centre, sans la tourner.
+     */
+    static func expose(_ first: CIImage, _ second: CIImage) -> CIImage {
+        let e = second.extent
+        let under = crop(first, aspect: e.width / e.height)
+        let placed = under.transformed(by: CGAffineTransform(translationX: e.minX, y: e.minY)
+            .scaledBy(x: e.width / under.extent.width, y: e.height / under.extent.height))
+        // La moyenne se fait en lumière réelle : dans l'espace de travail, l'image serait trop sombre.
+        func half(_ img: CIImage) -> CIImage? {
+            img.matchedFromWorkingSpace(to: linearSpace)?
+                .applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.5)])
+        }
+        guard let a = half(placed.clampedToExtent().cropped(to: e)), let b = half(second) else { return second }
+        let sum = a.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: b])
+        return (sum.matchedToWorkingSpace(from: linearSpace) ?? second).cropped(to: e).settingAlphaOne(in: e)
     }
 
     // MARK: - Flou artistique
@@ -170,7 +242,7 @@ enum Look {
                        format: .RGBA8, colorSpace: drawingSpace)
     }()
 
-    private static func grain(_ img: CIImage, _ e: CGRect, _ offset: CGPoint) -> CIImage {
+    private static func grain(_ img: CIImage, _ e: CGRect, _ offset: CGPoint, _ amount: CGFloat) -> CIImage {
         let scale = max(1, min(e.width, e.height) / grainCells)
         let t = CGAffineTransform(scaleX: scale, y: scale)
             .concatenating(CGAffineTransform(translationX: e.minX + offset.x * 256 * scale,
@@ -178,7 +250,8 @@ enum Look {
         let tile = CIFilter.affineTile()
         tile.inputImage = noise
         tile.transform = t
-        guard let tiled = tile.outputImage else { return img }
+        guard var tiled = tile.outputImage else { return img }
+        if amount != 1 { tiled = tiled.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: amount)]) }
         return tiled.cropped(to: e).composited(over: img)
     }
 

@@ -9,18 +9,26 @@ final class CardButton: UIControl {
     private let shape = UIView()
     private let titleLabel = UILabel()
     private let detailLabel = UILabel()
+    private let knob = UIImageView(image: UIImage(systemName: "slider.horizontal.3"))
+    private let compact: Bool
 
     var isOn = false {
         didSet { refresh() }
     }
 
-    /// `ratio` : largeur / hauteur du petit cadre dessiné au-dessus du titre.
-    init(label: String, symbol: String? = nil, title: String? = nil, ratio: CGFloat? = nil) {
+    /// Repère d'un réglage : toucher encore le bouton actif ouvre un curseur.
+    var isAdjustable = false {
+        didSet { refresh() }
+    }
+
+    /// `ratio` : largeur / hauteur du petit cadre dessiné au-dessus du titre. `compact` : bouton bas, sur deux rangées.
+    init(label: String, symbol: String? = nil, title: String? = nil, ratio: CGFloat? = nil, compact: Bool = false) {
+        self.compact = compact
         super.init(frame: .zero)
-        layer.cornerRadius = 18
+        layer.cornerRadius = compact ? 14 : 18
         layer.cornerCurve = .continuous
         icon.contentMode = .center
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: compact ? 14 : 20, weight: .medium)
         shape.layer.borderWidth = 2
         shape.layer.cornerRadius = 5
         // Hauteur fixe : les titres restent alignés quelles que soient les proportions dessinées.
@@ -28,7 +36,7 @@ final class CardButton: UIControl {
         shapeBox.isHidden = ratio == nil
         shape.translatesAutoresizingMaskIntoConstraints = false
         shapeBox.addSubview(shape)
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: compact ? 12 : 15, weight: .semibold)
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontSizeToFitWidth = true
         titleLabel.minimumScaleFactor = 0.75
@@ -38,10 +46,13 @@ final class CardButton: UIControl {
         let stack = UIStackView(arrangedSubviews: [icon, shapeBox, titleLabel, detailLabel])
         stack.axis = .vertical
         stack.alignment = .center
-        stack.spacing = 5
+        stack.spacing = compact ? 1 : 5
         stack.isUserInteractionEnabled = false
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
+        knob.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)
+        knob.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(knob)
         let r = ratio ?? 1
         let height = min(40, 34 / r)
         NSLayoutConstraint.activate([
@@ -55,6 +66,8 @@ final class CardButton: UIControl {
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
             stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 4),
             stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            knob.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            knob.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
         ])
         isAccessibilityElement = true
         accessibilityLabel = label
@@ -80,7 +93,22 @@ final class CardButton: UIControl {
         titleLabel.textColor = color
         detailLabel.textColor = isOn ? Palette.bg : Palette.inkDim
         shape.layer.borderColor = color.resolvedColor(with: traitCollection).cgColor
+        knob.tintColor = color
+        knob.isHidden = !(isOn && isAdjustable)
         accessibilityTraits = isOn ? [.button, .selected] : .button
+        if !isEnabled { accessibilityTraits.insert(.notEnabled) }
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            alpha = isEnabled ? 1 : 0.4
+            refresh()
+        }
+    }
+
+    /// Deux rangées serrées : la zone sensible prend aussi l'espace entre les boutons.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        (compact ? bounds.insetBy(dx: -3, dy: -2) : bounds).contains(point)
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -89,8 +117,117 @@ final class CardButton: UIControl {
     }
 
     override var isHighlighted: Bool {
-        didSet { alpha = isHighlighted ? 0.55 : 1 }
+        didSet { alpha = isHighlighted ? 0.55 : isEnabled ? 1 : 0.4 }
     }
+}
+
+/// Curseur « Léger – Fort » de l'app.
+final class LevelSlider: UIStackView {
+    let slider = UISlider()
+
+    init(label: String) {
+        super.init(frame: .zero)
+        func end(_ text: String) -> UILabel {
+            let l = UILabel()
+            l.text = text
+            l.font = .systemFont(ofSize: 14, weight: .medium)
+            l.textColor = Palette.inkDim
+            l.isAccessibilityElement = false
+            l.setContentHuggingPriority(.required, for: .horizontal)
+            return l
+        }
+        slider.minimumTrackTintColor = Palette.ink
+        slider.maximumTrackTintColor = Palette.inkDim.withAlphaComponent(0.45)
+        slider.thumbTintColor = Palette.accent
+        slider.accessibilityLabel = label
+        slider.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        spacing = 12
+        for v in [end("Léger"), slider, end("Fort")] { addArrangedSubview(v) }
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+
+    /// Un curseur sans effet reste à sa place, estompé.
+    var isActive = true {
+        didSet {
+            slider.isEnabled = isActive
+            alpha = isActive ? 1 : 0.4
+        }
+    }
+}
+
+/// Réglage d'une intensité, à la place des boutons de l'onglet : retour, nom, éteindre, et le curseur dessous.
+final class AdjustView: UIStackView {
+    /// Le plus léger : en dessous, un effet allumé ne se verrait plus.
+    static let minimum: CGFloat = 0.1
+
+    let back = CardButton(label: "Retour", symbol: "chevron.left")
+    let off = CardButton(label: "Éteindre", title: "Éteindre")
+    private let titleLabel = UILabel()
+    private let row = LevelSlider(label: "Intensité")
+    private var normal: CGFloat = 1
+
+    var onChange: ((CGFloat) -> Void)?
+    var onEnd: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        titleLabel.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
+        titleLabel.textColor = Palette.ink
+        titleLabel.textAlignment = .center
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.7
+        let head = UIStackView(arrangedSubviews: [back, titleLabel, off])
+        head.spacing = 8
+        axis = .vertical
+        distribution = .equalSpacing
+        addArrangedSubview(head)
+        addArrangedSubview(row)
+        for b in [back, off] {
+            b.widthAnchor.constraint(equalToConstant: 88).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        }
+        row.slider.minimumValue = Float(AdjustView.minimum)
+        row.slider.maximumValue = 1
+        row.slider.addTarget(self, action: #selector(changed), for: .valueChanged)
+        row.slider.addTarget(self, action: #selector(ended), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+
+    /// `normal` : valeur de départ, où le curseur s'arrête un instant. `level` nil : rien à régler.
+    func show(title: String, level: CGFloat?, normal: CGFloat, canTurnOff: Bool) {
+        self.normal = normal
+        self.title = title
+        off.alpha = canTurnOff ? 1 : 0   // Garde sa place : le titre reste centré.
+        off.isUserInteractionEnabled = canTurnOff
+        off.isAccessibilityElement = canTurnOff
+        row.isActive = level != nil
+        row.slider.value = Float(level ?? 1)
+        row.slider.accessibilityLabel = "Intensité, \(title)"
+        refresh(level)
+    }
+
+    private var title = ""
+
+    private func refresh(_ level: CGFloat?) {
+        let percent = level.map { "\(Int(($0 * 100).rounded())) %" }
+        titleLabel.text = [title, percent].compactMap { $0 }.joined(separator: " · ")
+        row.slider.accessibilityValue = percent
+    }
+
+    @objc private func changed() {
+        var level = CGFloat(row.slider.value)
+        if abs(level - normal) < 0.03 {
+            level = normal
+            row.slider.value = Float(normal)   // Le bouton s'arrête avec le nombre.
+        }
+        refresh(level)
+        onChange?(level)
+        if !row.slider.isTracking { onEnd?() }   // VoiceOver règle le curseur sans le toucher.
+    }
+
+    @objc private func ended() { onEnd?() }
 }
 
 /// Onglet sous l'image : souligné quand il est ouvert, avec un point quand il contient un réglage actif.
@@ -161,8 +298,14 @@ final class FilterChip: UIControl {
     let thumb = UIImageView()
     private let ring = UIView()
     private let label = UILabel()
+    private let knob = UIImageView(image: UIImage(systemName: "slider.horizontal.3"))
 
     var isChosen = false {
+        didSet { refresh() }
+    }
+
+    /// Repère d'un réglage : toucher encore le filtre choisi ouvre son curseur.
+    var isAdjustable = false {
         didSet { refresh() }
     }
 
@@ -184,7 +327,13 @@ final class FilterChip: UIControl {
         label.setContentCompressionResistancePriority(.required, for: .vertical)
         label.setContentHuggingPriority(.required, for: .vertical)
 
-        for v in [ring, thumb, label] {
+        knob.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+        knob.contentMode = .center
+        knob.tintColor = Palette.ink
+        knob.backgroundColor = Palette.card
+        knob.layer.cornerRadius = 12
+
+        for v in [ring, thumb, label, knob] {
             v.translatesAutoresizingMaskIntoConstraints = false
             v.isUserInteractionEnabled = false
             addSubview(v)
@@ -198,6 +347,10 @@ final class FilterChip: UIControl {
             thumb.bottomAnchor.constraint(equalTo: ring.bottomAnchor, constant: -4),
             thumb.leadingAnchor.constraint(equalTo: ring.leadingAnchor, constant: 4),
             thumb.trailingAnchor.constraint(equalTo: ring.trailingAnchor, constant: -4),
+            knob.widthAnchor.constraint(equalToConstant: 24),
+            knob.heightAnchor.constraint(equalToConstant: 24),
+            knob.centerXAnchor.constraint(equalTo: thumb.centerXAnchor),
+            knob.centerYAnchor.constraint(equalTo: thumb.centerYAnchor),
             label.topAnchor.constraint(equalTo: ring.bottomAnchor, constant: 1),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
@@ -214,6 +367,8 @@ final class FilterChip: UIControl {
         ring.layer.borderWidth = isChosen ? 2.5 : 0
         ring.layer.borderColor = Palette.accent.resolvedColor(with: traitCollection).cgColor
         label.textColor = isChosen ? Palette.ink : Palette.inkDim
+        knob.isHidden = !(isChosen && isAdjustable)
+        accessibilityHint = isChosen && isAdjustable ? "Règle l’intensité du filtre." : nil
         accessibilityTraits = isChosen ? [.button, .selected] : .button
     }
 
@@ -230,6 +385,12 @@ final class FilterChip: UIControl {
 /// Déclencheur : large pastille de couleur, qui s'enfonce au toucher.
 final class ShutterButton: UIControl {
     private let cross = UIImageView(image: UIImage(systemName: "xmark"))
+    private let stepLabel = UILabel()
+
+    /// Double exposition : prise à faire (1 ou 2), écrite sur le bouton ; 0 pour une photo simple.
+    var step = 0 {
+        didSet { refresh() }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -239,9 +400,13 @@ final class ShutterButton: UIControl {
         cross.contentMode = .center
         cross.isHidden = true
         addSubview(cross)
+        stepLabel.font = .monospacedDigitSystemFont(ofSize: 22, weight: .bold)
+        stepLabel.textColor = Palette.onAccent
+        stepLabel.textAlignment = .center
+        addSubview(stepLabel)
         isAccessibilityElement = true
         accessibilityTraits = .button
-        accessibilityLabel = "Prendre la photo"
+        refresh()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -250,14 +415,19 @@ final class ShutterButton: UIControl {
         super.layoutSubviews()
         layer.cornerRadius = bounds.height / 2
         cross.frame = bounds
+        stepLabel.frame = bounds
     }
 
     /// Pendant le compte à rebours, une croix apparaît (toucher = annuler).
     var isArmed = false {
-        didSet {
-            cross.isHidden = !isArmed
-            accessibilityLabel = isArmed ? "Annuler le minuteur" : "Prendre la photo"
-        }
+        didSet { refresh() }
+    }
+
+    private func refresh() {
+        cross.isHidden = !isArmed
+        stepLabel.isHidden = isArmed || step == 0
+        stepLabel.text = "\(step)/2"
+        accessibilityLabel = isArmed ? "Annuler le minuteur" : ["Prendre la photo", "Prendre la première prise", "Prendre la seconde prise"][step]
     }
 
     override var isHighlighted: Bool {
@@ -385,6 +555,28 @@ final class ZoomBar: UIView {
 
     @objc private func tapped(_ b: UIButton) {
         onSelect?(steps[b.tag])
+    }
+}
+
+/// Rappel posé sur l'image pendant la seconde prise : un toucher propose de garder, refaire ou enregistrer la première.
+final class FirstShotButton: UIButton {
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: 118, height: ZoomBar.height))
+        backgroundColor = Palette.card
+        layer.cornerRadius = ZoomBar.height / 2
+        tintColor = Palette.ink
+        setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)), for: .normal)
+        setTitle("  1re prise", for: .normal)
+        setTitleColor(Palette.ink, for: .normal)
+        titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        accessibilityLabel = "Annuler ou refaire la première prise"
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.55 : 1 }
     }
 }
 

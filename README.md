@@ -7,6 +7,16 @@ Appareil photo Android avec filtres en direct, dans l'esprit de Retrica.
 - Flou artistique en direct : **Flou rond** (net au centre, flou autour) ou **Flou bande**
   (effet miniature). Touche l'image pour placer la zone nette, et règle l'intensité avec le
   curseur Léger / Fort.
+- Sur iPhone, onglet **Effets** : vignette, grain, halo lumineux, fuite de lumière, poussières et rayures, franges de
+  couleur, date incrustée et cadre (bord blanc d'instantané ou bord noir de négatif). Un toucher allume l'effet, un
+  second ouvre son curseur Léger / Fort (la date s'éteint, le cadre passe au suivant). **Éteindre** coupe
+  tous les effets, et la double exposition si la première prise n'est pas encore faite ; une première prise déjà faite
+  est gardée et attend la seconde. La fuite et les poussières changent à chaque photo : celles de l'écran sont celles de
+  la photo.
+- Sur iPhone, **double exposition** (bouton **Double**, onglet Effets) : deux prises superposées en une seule photo. Le
+  déclencheur affiche 1/2 puis 2/2, et la première prise reste visible en transparence pour cadrer la seconde. Touche
+  **1re prise** pour la refaire ou l'enregistrer seule. Si l'app se ferme entre les deux, elle la retrouve au retour
+- Sur iPhone, l'intensité du filtre se règle aussi : touche encore le filtre choisi
 - Vignette et grain de film, minuteur 3 s / 10 s, flash (flash écran pour les selfies)
 - Toucher pour faire la mise au point, pincer pour zoomer, double toucher pour changer de caméra
 - Sur iPhone, tous les objectifs arrière : touche **0,5×** pour l'ultra grand-angle, **1×** pour le grand-angle, et le téléobjectif
@@ -82,3 +92,5 @@ quand le téléphone est sur le même Wi-Fi que le Mac où tourne AltServer.
 | `app/src/main/java/com/pellicule/app/Formats.kt` | Formats d'image (4:3, 16:9, plein écran, 1:1, 3:2). Pour en ajouter un, c'est ici. |
 | `app/src/main/java/com/pellicule/app/PhotoSaver.kt` | Enregistrement dans la galerie |
 | `app/src/main/res/layout/activity_main.xml` | Disposition de l'écran |
+| `ios/Pellicule/Look.swift` | iPhone : réglages gardés avec chaque photo, et ordre du rendu (aperçu et photo) |
+| `ios/Pellicule/Effects.swift` | iPhone : les effets de l'onglet Effets, tous dessinés par le code |

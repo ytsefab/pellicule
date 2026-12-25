@@ -24,8 +24,11 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
 
     // Réglages (mémorisés)
     private var current = 0
-    private var vignetteOn = false
-    private var grainOn = false
+    /// Intensité de chaque filtre, si elle a été changée.
+    private var filterLevels: [String: CGFloat] = [:]
+    private var effectsOn: Set<Effect> = []
+    private var effectLevels: [Effect: CGFloat] = [:]
+    private var frameStyle = FrameStyle.none
     private var timerSeconds = 0
     private var flashMode = FlashMode.off
     private var blurMode = BlurMode.off
@@ -38,6 +41,13 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private var spread: CGFloat = 1
     private var previewAspect: CGFloat = 0.75
     private var shownVignette: CGFloat = 0
+    /// Tirage de la fuite et des poussières, renouvelé après chaque photo.
+    private var seed = UInt32.random(in: 0...UInt32.max)
+    private enum Adjusting: Equatable { case filter, effect(Effect) }
+    private var adjusting: Adjusting?
+    /// Double exposition demandée. Jamais mémorisée : l'app s'ouvre pour une photo simple, sauf si une première prise attend.
+    private var double = false
+    private var firstWaiting = false
     private let focusTween = Tween()
     private let vignetteTween = Tween()
     private var announceToken = 0
@@ -73,8 +83,11 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     // Vues
     private let flashButton = CardButton(label: "Flash", symbol: FlashMode.off.symbol)
     private let timerButton = CardButton(label: "Minuteur", symbol: "timer")
-    private let vignetteButton = CardButton(label: "Vignette")
-    private let grainButton = CardButton(label: "Grain")
+    private let effectButtons = Effect.allCases.map { CardButton(label: $0.name, symbol: $0.symbol, title: $0.title, compact: true) }
+    private let effectsOffButton = CardButton(label: "Éteindre tous les effets", symbol: "power", title: "Éteindre", compact: true)
+    private let doubleButton = CardButton(label: "Double exposition", symbol: "square.on.square", title: "Double", compact: true)
+    private let firstButton = FirstShotButton()
+    private let adjustView = AdjustView()
     private let blurButtons = ["Sans", "Rond", "Bande"].map { CardButton(label: $0 == "Sans" ? "Sans flou" : "Flou \($0.lowercased())", title: $0) }
     private var formatButtons: [CardButton] = []
     private let previewFrame = UIView()
@@ -94,8 +107,8 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private let pageBox = UIView()
     private let tabs = ["Filtres", "Flou", "Effets", "Format"].map { TabButton(title: $0) }
     private var pages: [UIView] = []
-    private let blurRow = UIStackView()
-    private let blurSlider = UISlider()
+    private let blurRow = LevelSlider(label: "Intensité du flou")
+    private var blurSlider: UISlider { blurRow.slider }
     private let filterScroll = UIScrollView()
     private let filterStrip = UIStackView()
     private var chips: [FilterChip] = []
@@ -138,6 +151,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         camera.onState = { [weak self] state in self?.cameraChanged(state) }
         pipeline.onSaved = { [weak self] jpeg, thumb, date in self?.photoSaved(jpeg, thumb, date) }
         pipeline.onFailed = { [weak self] jpeg, thumb, date in self?.photoFailed(jpeg, thumb, date) }
+        pipeline.onFirst = { [weak self] ghost, found in self?.firstChanged(ghost, found: found) }
         pipeline.onBlocked = { [weak self] in self?.photosBlocked() }
         pipeline.start()
 
@@ -145,16 +159,18 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         selectFilter(current, announce: false)
         updateFlashUi()
         updateTimerUi()
-        updateGrainUi()
+        updateEffectsUi()
         updateBlurUi()
         updateFormatUi()
         updateVignette(animated: false)
+        tracker.onChange = { [weak self] in self?.pushLook() }   // La date et le cadre se tournent avec le téléphone.
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(appWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(openedFromControl), name: .openCamera, object: nil)
+        center.addObserver(self, selector: #selector(dayChanged), name: .NSCalendarDayChanged, object: nil)
         center.addObserver(self, selector: #selector(subjectAreaChanged), name: .AVCaptureDeviceSubjectAreaDidChange, object: nil)
 
         // Boutons de volume = déclencheur (iOS 17.2 et plus).
@@ -228,6 +244,11 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         } else if !capturing {
             camera.pause()
         }
+    }
+
+    /// Envoyé hors du fil principal.
+    @objc private func dayChanged() {
+        DispatchQueue.main.async { self.pushLook() }
     }
 
     @objc private func subjectAreaChanged() {
@@ -310,6 +331,15 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
                 page.trailingAnchor.constraint(equalTo: pageBox.trailingAnchor, constant: -margin),
             ])
         }
+        adjustView.isHidden = true
+        adjustView.translatesAutoresizingMaskIntoConstraints = false
+        pageBox.addSubview(adjustView)
+        NSLayoutConstraint.activate([
+            adjustView.topAnchor.constraint(equalTo: pageBox.topAnchor),
+            adjustView.bottomAnchor.constraint(equalTo: pageBox.bottomAnchor),
+            adjustView.leadingAnchor.constraint(equalTo: pageBox.leadingAnchor, constant: 12),
+            adjustView.trailingAnchor.constraint(equalTo: pageBox.trailingAnchor, constant: -12),
+        ])
         let tabRow = UIStackView(arrangedSubviews: tabs)
         tabRow.distribution = .fillEqually
         let controls = buildControls()
@@ -331,6 +361,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         // deux touchers rapprochés ne doivent pas y changer de caméra.
         view.addSubview(previewFrame)
         view.addSubview(zoomBar)
+        view.addSubview(firstButton)
         for v in [pageBox, tabRow, controls, toastLabel, screenFlash] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
@@ -425,25 +456,6 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func buildBlurPage() -> UIView {
-        func sliderLabel(_ text: String) -> UILabel {
-            let l = UILabel()
-            l.text = text
-            l.font = .systemFont(ofSize: 14, weight: .medium)
-            l.textColor = Palette.inkDim
-            l.isAccessibilityElement = false
-            l.setContentHuggingPriority(.required, for: .horizontal)
-            return l
-        }
-        blurSlider.minimumValue = 0
-        blurSlider.maximumValue = 1
-        blurSlider.minimumTrackTintColor = Palette.ink
-        blurSlider.maximumTrackTintColor = Palette.inkDim.withAlphaComponent(0.45)
-        blurSlider.thumbTintColor = Palette.accent
-        blurSlider.accessibilityLabel = "Intensité du flou"
-        blurSlider.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        blurRow.spacing = 12
-        for v in [sliderLabel("Léger"), blurSlider, sliderLabel("Fort")] { blurRow.addArrangedSubview(v) }
-
         for (i, b) in blurButtons.enumerated() {
             b.tag = i
             b.heightAnchor.constraint(equalToConstant: 44).isActive = true
@@ -454,8 +466,22 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         return page
     }
 
+    /// Les huit effets d'un coup d'œil, sur deux rangées, avec la double exposition et de quoi tout éteindre.
     private func buildEffectsPage() -> UIView {
-        cardRow([vignetteButton, grainButton])
+        let rows = [effectButtons.prefix(4) + [doubleButton], effectButtons.suffix(4) + [effectsOffButton]].map { part -> UIStackView in
+            let row = cardRow(Array(part))
+            row.spacing = 6
+            return row
+        }
+        let grid = UIStackView(arrangedSubviews: rows)
+        grid.axis = .vertical
+        grid.distribution = .fillEqually
+        grid.spacing = 4
+        for (effect, b) in zip(Effect.allCases, effectButtons) {
+            b.tag = effect.rawValue
+            b.isAdjustable = effect.hasLevel
+        }
+        return grid
     }
 
     private func buildFormatPage() -> UIView {
@@ -510,6 +536,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             let chip = FilterChip(title: filter.name)
             chip.accessibilityLabel = "Filtre \(filter.name)"
             chip.tag = i
+            chip.isAdjustable = i > 0   // Rien à doser sur « Naturel ».
             chip.addTarget(self, action: #selector(chipTapped(_:)), for: .touchUpInside)
             chips.append(chip)
             filterStrip.addArrangedSubview(chip)
@@ -555,8 +582,14 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private func setupActions() {
         flashButton.addTarget(self, action: #selector(onFlash), for: .touchUpInside)
         timerButton.addTarget(self, action: #selector(onTimer), for: .touchUpInside)
-        vignetteButton.addTarget(self, action: #selector(onVignette), for: .touchUpInside)
-        grainButton.addTarget(self, action: #selector(onGrain), for: .touchUpInside)
+        for b in effectButtons { b.addTarget(self, action: #selector(onEffect(_:)), for: .touchUpInside) }
+        effectsOffButton.addTarget(self, action: #selector(turnEffectsOff), for: .touchUpInside)
+        doubleButton.addTarget(self, action: #selector(onDouble), for: .touchUpInside)
+        firstButton.addTarget(self, action: #selector(askAboutFirst), for: .touchUpInside)
+        adjustView.back.addTarget(self, action: #selector(closeAdjust), for: .touchUpInside)
+        adjustView.off.addTarget(self, action: #selector(turnAdjustedOff), for: .touchUpInside)
+        adjustView.onChange = { [weak self] level in self?.adjusted(level) }
+        adjustView.onEnd = { [weak self] in self?.savePrefs() }
         for b in blurButtons { b.addTarget(self, action: #selector(onBlur(_:)), for: .touchUpInside) }
         for b in formatButtons { b.addTarget(self, action: #selector(onFormat(_:)), for: .touchUpInside) }
         for (i, tab) in tabs.enumerated() {
@@ -623,6 +656,8 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private func selectTab(_ index: Int) {
+        adjusting = nil
+        adjustView.isHidden = true
         for (i, tab) in tabs.enumerated() {
             tab.isOpen = i == index
             pages[i].isHidden = i != index
@@ -641,16 +676,140 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         savePrefs()
     }
 
-    @objc private func onVignette() {
-        vignetteOn.toggle()
+    /// Un toucher allume ; un autre ouvre le curseur. La date s'éteint au second, le cadre passe au suivant.
+    @objc private func onEffect(_ button: CardButton) {
+        guard let effect = Effect(rawValue: button.tag) else { return }
+        switch effect {
+        case .frame:
+            frameStyle = FrameStyle(rawValue: frameStyle.rawValue + 1) ?? .none
+            if frameStyle == .none { effectsOn.remove(.frame) } else { effectsOn.insert(.frame) }
+            announce(frameStyle == .none ? "Sans cadre" : frameStyle.title, "Cadre")
+        case .date where effectsOn.contains(.date):
+            effectsOn.remove(.date)
+        case _ where effectsOn.contains(effect):
+            return openAdjust(.effect(effect))
+        default:
+            effectsOn.insert(effect)
+            announce(effect.name, effect.hasLevel ? "Touche encore le bouton pour régler" : "Imprimée sur la photo", hold: effect.hasLevel ? 1.6 : 0.7)
+        }
+        effectsChanged()
+    }
+
+    /// Les intensités sont gardées pour la prochaine fois.
+    @objc private func turnEffectsOff() {
+        effectsOn = []
+        frameStyle = .none
+        if pipeline.first == nil { double = false }   // Une première prise déjà faite est une photo : elle reste.
+        announce("Effets éteints", "Filtre, flou et format gardés")
+        effectsChanged()
+    }
+
+    private func effectsChanged() {
+        updateEffectsUi()
         updateVignette(animated: true)
         savePrefs()
     }
 
-    @objc private func onGrain() {
-        grainOn.toggle()
-        updateGrainUi()
-        savePrefs()
+    // MARK: - Double exposition
+
+    @objc private func onDouble() {
+        guard !busy else { return }
+        guard pipeline.first == nil else { return askAboutFirst() }
+        double.toggle()
+        announce(double ? "Double exposition" : "Photo simple", double ? "Deux prises, une seule photo" : "Double exposition éteinte", hold: double ? 1.6 : 0.7)
+        updateEffectsUi()
+    }
+
+    private func firstChanged(_ ghost: CIImage?, found: Bool) {
+        shared.ghost = ghost
+        if pipeline.first != nil {
+            // Image arrivée en retard, alors que l'utilisateur est repassé en photo simple.
+            guard found || double else { return pipeline.saveFirstAlone() }
+            double = true
+            if found {
+                firstWaiting = true
+                showWaitingMessages()
+            } else {
+                announce("Première prise gardée", "Cadre la seconde par-dessus", hold: 1.6)
+                if pipeline.first?.memory != nil { toast("Il n’y a plus de place : la première prise sera perdue si Pellicule se ferme.") }
+            }
+        }
+        updateEffectsUi()
+        showBars(!zoomBar.isHidden)
+        placeZoomBar()
+    }
+
+    /// Toucher « 1re prise », ou réouverture de l'app avec une première prise en attente.
+    @objc private func askAboutFirst() {
+        let found = firstWaiting
+        guard pipeline.first != nil, !busy else { return }
+        guard presentedViewController == nil, view.window != nil, !AppActivity.shared.isBackground else { return }
+        firstWaiting = false
+        cancelCountdown()
+        let alert = UIAlertController(title: found ? "Double exposition en cours" : "Première prise",
+                                      message: found ? "Pellicule a gardé la première prise. Il manque la seconde." : "Elle attend la seconde pour faire une seule photo.",
+                                      preferredStyle: .alert)
+        func add(_ title: String, _ style: UIAlertAction.Style = .default, _ action: @escaping () -> Void = {}) {
+            alert.addAction(UIAlertAction(title: title, style: style) { _ in
+                action()
+                self.updateEffectsUi()
+                DispatchQueue.main.async { self.showWaitingMessages() }
+            })
+        }
+        add("Continuer", .cancel)
+        add("L’enregistrer seule") {
+            self.double = false
+            self.pipeline.saveFirstAlone()
+        }
+        add(found ? "Abandonner et supprimer" : "Supprimer et refaire", .destructive) {
+            if found { self.double = false }
+            self.pipeline.discardFirst()
+        }
+        present(alert, animated: true)
+    }
+
+    // MARK: - Intensités
+
+    private func level(_ effect: Effect) -> CGFloat { effectLevels[effect] ?? effect.defaultLevel }
+    private var filterLevel: CGFloat { filterLevels[FILTERS[current].name] ?? 1 }
+
+    private func openAdjust(_ target: Adjusting) {
+        adjusting = target
+        updateAdjustUi()
+        pages.forEach { $0.isHidden = true }
+        adjustView.isHidden = false
+        UIAccessibility.post(notification: .layoutChanged, argument: adjustView)
+    }
+
+    private func updateAdjustUi() {
+        switch adjusting {
+        case .filter: adjustView.show(title: FILTERS[current].name, level: current == 0 ? nil : filterLevel, normal: 1, canTurnOff: false)
+        case .effect(let e): adjustView.show(title: e.title, level: level(e), normal: e.defaultLevel, canTurnOff: true)
+        case nil: break
+        }
+    }
+
+    @objc private func closeAdjust() {
+        // VoiceOver reprend sur le bouton qui a ouvert le curseur.
+        var origin: UIView = chips[current]
+        if case .effect(let effect) = adjusting { origin = effectButtons[effect.rawValue] }
+        selectTab(adjusting == .filter ? 0 : 2)
+        UIAccessibility.post(notification: .layoutChanged, argument: origin)
+    }
+
+    @objc private func turnAdjustedOff() {
+        if case .effect(let effect) = adjusting { effectsOn.remove(effect) }
+        closeAdjust()
+        effectsChanged()
+    }
+
+    private func adjusted(_ value: CGFloat) {
+        switch adjusting {
+        case .filter: filterLevels[FILTERS[current].name] = value < 1 ? value : nil
+        case .effect(let effect): effectLevels[effect] = value
+        case nil: return
+        }
+        updateVignette(animated: false)
     }
 
     @objc private func onBlur(_ button: CardButton) {
@@ -680,6 +839,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     @objc private func chipTapped(_ chip: FilterChip) {
+        if chip.tag == current, current > 0 { return openAdjust(.filter) }
         selectFilter(chip.tag)
     }
 
@@ -699,8 +859,11 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         tabs[0].show(active: false, value: FILTERS[current].name)
         if didInitialScroll { scrollToChip(animated: true) }
         updateVignette(animated: true)
+        updateAdjustUi()
         if shouldAnnounce {
-            announce(FILTERS[current].name, String(format: "%02d / %02d", current + 1, n))
+            // Une intensité réduite se rappelle : sinon le filtre paraîtrait en panne.
+            let reduced = current > 0 && filterLevel < 1 ? "  ·  \(Int((filterLevel * 100).rounded())) %" : ""
+            announce(FILTERS[current].name, String(format: "%02d / %02d", current + 1, n) + reduced)
         }
         defaults.set(current, forKey: "filter")
     }
@@ -735,14 +898,10 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     private var effectiveVignette: CGFloat {
-        max(FILTERS[current].vignette, vignetteOn ? 0.75 : 0)
+        max(FILTERS[current].vignette * filterLevel, effectsOn.contains(.vignette) ? level(.vignette) : 0)
     }
 
     private func updateVignette(animated: Bool) {
-        vignetteButton.show(symbol: "camera.aperture", title: "Vignette", detail: vignetteOn ? "Activée" : "Désactivée")
-        vignetteButton.accessibilityValue = vignetteOn ? "Activée" : "Désactivée"
-        vignetteButton.isOn = vignetteOn
-        updateEffectsTab()
         let target = effectiveVignette
         vignetteTween.cancel()
         guard animated, abs(target - shownVignette) > 0.001 else {
@@ -757,23 +916,26 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         }
     }
 
-    private func updateGrainUi() {
-        grainButton.show(symbol: "aqi.medium", title: "Grain", detail: grainOn ? "Activé" : "Désactivé")
-        grainButton.accessibilityValue = grainOn ? "Activé" : "Désactivé"
-        grainButton.isOn = grainOn
-        updateEffectsTab()
-        pushLook()
-    }
-
-    private func updateEffectsTab() {
-        let names = [vignetteOn ? "Vignette" : nil, grainOn ? "Grain" : nil].compactMap { $0 }
+    private func updateEffectsUi() {
+        for (effect, b) in zip(Effect.allCases, effectButtons) {
+            let on = effectsOn.contains(effect)
+            if effect == .frame { b.show(symbol: effect.symbol, title: on ? frameStyle.title : effect.title) }
+            b.isOn = on
+            b.accessibilityValue = effect == .frame ? frameStyle.title : on ? "Allumé" : "Éteint"
+            b.accessibilityHint = on && effect.hasLevel ? "Règle l’intensité ou éteint." : nil
+        }
+        let waiting = pipeline.first != nil
+        effectsOffButton.isEnabled = !effectsOn.isEmpty || (double && !waiting)
+        doubleButton.isOn = double
+        doubleButton.accessibilityValue = waiting ? "Première prise faite" : double ? "Allumé" : "Éteint"
+        shutter.step = waiting ? 2 : double ? 1 : 0
+        let names = Effect.allCases.filter(effectsOn.contains).map(\.name) + (double ? ["Double exposition"] : [])
         tabs[2].show(active: !names.isEmpty, value: names.isEmpty ? "Aucun" : names.joined(separator: ", "))
     }
 
     private func updateBlurUi() {
         for (i, b) in blurButtons.enumerated() { b.isOn = i == blurMode.rawValue }
-        blurSlider.isEnabled = blurMode != .off
-        blurRow.alpha = blurMode == .off ? 0.4 : 1
+        blurRow.isActive = blurMode != .off
         tabs[1].show(active: blurMode != .off, value: blurButtons[blurMode.rawValue].accessibilityLabel)
         if blurMode == .off {
             focusTween.cancel()
@@ -807,11 +969,31 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             previewFrame.frame = frame
             previewFrame.layoutIfNeeded()
         }
-        zoomBar.frame.origin = CGPoint(x: frame.minX + 14, y: frame.maxY - 14 - ZoomBar.height)
+        placeZoomBar()
         if abs(aspect - previewAspect) > 0.0001 {
             previewAspect = aspect
             pushLook()
         }
+    }
+
+    /// En bas à gauche de l'image, ou juste au-dessus de la date quand elle passerait dessous.
+    /// Le rappel de la première prise se pose au-dessus, avec la même règle.
+    private func placeZoomBar() {
+        let frame = previewFrame.frame
+        let date = Look.stampArea(in: frame.size, shared.get())?.offsetBy(dx: frame.minX, dy: frame.minY)
+        func place(_ size: CGSize, above bottom: CGFloat) -> CGPoint {
+            var box = CGRect(origin: CGPoint(x: frame.minX + 14, y: bottom - size.height), size: size)
+            if let date, date.insetBy(dx: -8, dy: -8).intersects(box) { box.origin.y = date.minY - 8 - size.height }
+            return box.origin
+        }
+        zoomBar.frame.origin = place(zoomBar.frame.size, above: frame.maxY - 14)
+        firstButton.frame.origin = place(firstButton.frame.size, above: zoomBar.frame.minY - 8)
+    }
+
+    /// Commandes posées sur l'image : cachées pendant le décompte et derrière un message.
+    private func showBars(_ visible: Bool) {
+        zoomBar.isHidden = !visible
+        firstButton.isHidden = !visible || pipeline.first == nil
     }
 
     private func updateFlashUi() {
@@ -830,15 +1012,26 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     /// Transmet les réglages affichés au fil de l'aperçu.
     private func pushLook() {
         var s = LookSettings()
-        s.matrix = FILTERS[current].matrix
+        s.matrix = FILTERS[current].matrix.partial(filterLevel)
         s.vignette = shownVignette
-        s.grain = grainOn
+        s.grain = effectsOn.contains(.grain)
+        s.grainAmount = level(.grain) / Effect.grain.defaultLevel
+        func strength(_ effect: Effect) -> CGFloat { effectsOn.contains(effect) ? level(effect) : 0 }
+        s.halo = strength(.halo)
+        s.leak = strength(.leak)
+        s.dust = strength(.dust)
+        s.fringe = strength(.fringe)
+        s.stamp = effectsOn.contains(.date) ? Look.stamp(for: Date()) : nil
+        s.frame = frameStyle
+        s.seed = seed
+        s.orientation = tracker.orientation.rawValue
         s.blur = blurMode
         s.blurIntensity = blurIntensity
         s.focus = drawnFocus
         s.spread = spread
         s.aspect = previewAspect
         shared.set(s)
+        placeZoomBar()
     }
 
     /// Réglages de la photo : les valeurs visées, sans les étapes d'animation.
@@ -847,6 +1040,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         s.vignette = effectiveVignette
         s.focus = focusTarget
         s.spread = 1
+        if s.stamp != nil { s.stamp = Look.stamp(for: Date()) }
         return s
     }
 
@@ -899,6 +1093,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         guard !AppActivity.shared.isBackground else { return }   // Processeur graphique interdit.
         let size = metalLayer.drawableSize
         guard size.width > 0, size.height > 0 else { return }
+        let frame = shared.ghost.map { Look.expose($0, frame) } ?? frame
         let base = Look.crop(frame, aspect: size.width / size.height)
         let k = max(size.width / base.extent.width, size.height / base.extent.height)
         var image = base.transformed(by: CGAffineTransform(scaleX: k, y: k))
@@ -950,13 +1145,13 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         permissionButton.setTitle(button, for: .normal)
         permissionButton.isHidden = button == nil
         permissionPanel.isHidden = false
-        zoomBar.isHidden = true
+        showBars(false)
         if changed { UIAccessibility.post(notification: .announcement, argument: message) }
     }
 
     private func hidePanel() {
         permissionPanel.isHidden = true
-        zoomBar.isHidden = countdownTimer != nil
+        showBars(countdownTimer == nil)
     }
 
     private func startCamera() {
@@ -1028,7 +1223,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     private func startCountdown() {
         countdownLeft = timerSeconds
         shutter.isArmed = true
-        zoomBar.isHidden = true
+        showBars(false)
         titleTop.constant = 96   // L'étiquette passe sous le décompte.
         countdownTick()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.countdownTick() }
@@ -1062,7 +1257,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         countdownBox.isHidden = true
         titleTop.constant = 14
         shutter.isArmed = false
-        zoomBar.isHidden = !permissionPanel.isHidden
+        showBars(permissionPanel.isHidden)
     }
 
     private func capture() {
@@ -1087,12 +1282,23 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
 
     private func shoot(flash: AVCaptureDevice.FlashMode, screenFlash: Bool, _ settings: LookSettings, _ orientation: CGImagePropertyOrientation) {
         let pipeline = self.pipeline
+        let double = self.double
+        let first = pipeline.first
         var ended = false   // Fil principal.
         let take = { [weak self] in
             self?.blink()
+            self?.drawAgain()
             self?.camera.capture(flash: flash) { data in
                 // Mise de côté sur disque avant toute autre chose.
-                if let data { pipeline.add(data, settings: settings, orientation: orientation) }
+                if let data {
+                    if let first {
+                        pipeline.addSecond(data, over: first, settings: settings, orientation: orientation)
+                    } else if double {
+                        pipeline.addFirst(data, settings: settings, orientation: orientation)
+                    } else {
+                        pipeline.add(data, settings: settings, orientation: orientation)
+                    }
+                }
                 DispatchQueue.main.async {
                     guard !ended else { return }
                     ended = true
@@ -1106,6 +1312,12 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
         } else {
             take()
         }
+    }
+
+    /// La photo part avec le tirage affiché ; la suivante en aura un autre. Le changement est caché par le noir du déclenchement.
+    private func drawAgain() {
+        seed = UInt32.random(in: 0...UInt32.max)
+        pushLook()
     }
 
     private func captureEnded(ok: Bool, screenFlash: Bool) {
@@ -1156,6 +1368,7 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
             toast(text)
         }
         if failureWaiting { showBlockedPhotos() }
+        if firstWaiting { askAboutFirst() }
     }
 
     private func showBlockedPhotos() {
@@ -1333,8 +1546,15 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
 
     private func restorePrefs() {
         current = min(max(defaults.integer(forKey: "filter"), 0), FILTERS.count - 1)
-        vignetteOn = defaults.bool(forKey: "vignette")
-        grainOn = defaults.bool(forKey: "grain")
+        // Réglages absents (version plus ancienne) : effets éteints, intensités de départ.
+        frameStyle = FrameStyle(rawValue: defaults.integer(forKey: "frame")) ?? .none
+        for effect in Effect.allCases {
+            if effect == .frame ? frameStyle != .none : defaults.bool(forKey: effect.key) { effectsOn.insert(effect) }
+            if let v = defaults.object(forKey: effect.key + "_level") as? Double { effectLevels[effect] = min(max(CGFloat(v), AdjustView.minimum), 1) }
+        }
+        for (name, v) in defaults.dictionary(forKey: "filter_levels") as? [String: Double] ?? [:] {
+            filterLevels[name] = min(max(CGFloat(v), AdjustView.minimum), 1)
+        }
         let t = defaults.integer(forKey: "timer")
         timerSeconds = [0, 3, 10].contains(t) ? t : 0
         flashMode = FlashMode(rawValue: defaults.integer(forKey: "flash")) ?? .off
@@ -1346,8 +1566,10 @@ final class CameraViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     @objc private func savePrefs() {
-        defaults.set(vignetteOn, forKey: "vignette")
-        defaults.set(grainOn, forKey: "grain")
+        for effect in Effect.allCases where effect != .frame { defaults.set(effectsOn.contains(effect), forKey: effect.key) }
+        defaults.set(frameStyle.rawValue, forKey: "frame")
+        for (effect, level) in effectLevels { defaults.set(Double(level), forKey: effect.key + "_level") }
+        defaults.set(filterLevels.mapValues(Double.init), forKey: "filter_levels")
         defaults.set(timerSeconds, forKey: "timer")
         defaults.set(flashMode.rawValue, forKey: "flash")
         defaults.set(blurMode.rawValue, forKey: "blur")
