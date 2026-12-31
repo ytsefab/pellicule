@@ -43,6 +43,12 @@ final class PhotoJob {
         var attempts = 0
         /// Double exposition : identifiant de la première prise, superposée à cette photo.
         var first: String?
+        /// Retouche d'une photo existante ; `taken` : quand celle-ci a été prise, si elle l'indique.
+        var edited: Bool?
+        var taken: Date?
+
+        /// Date donnée à la photo dans Photos.
+        var shownDate: Date { taken ?? date }
     }
 
     let id: String
@@ -67,7 +73,7 @@ final class PhotoJob {
         self.info = info
     }
 
-    var fileName: String { "Pellicule_\(Int(info.date.timeIntervalSince1970)).jpg" }
+    var fileName: String { "Pellicule_\(Int(info.shownDate.timeIntervalSince1970)).jpg" }
 }
 
 /**
@@ -261,7 +267,7 @@ final class PhotoPipeline {
     static let memoryLimit = 3
 
     /// `date` : moment de la prise de vue (les photos ne finissent pas dans l'ordre où elles sont prises).
-    var onSaved: ((_ jpeg: Data, _ thumb: CGImage?, _ date: Date) -> Void)?
+    var onSaved: ((_ jpeg: Data, _ thumb: CGImage?, _ info: PhotoJob.Info) -> Void)?
     var onFailed: ((_ jpeg: Data?, _ thumb: CGImage?, _ date: Date) -> Void)?
     /// La file est arrêtée et de nouvelles photos sont bloquées : un seul message pour toutes.
     var onBlocked: (() -> Void)?
@@ -313,10 +319,10 @@ final class PhotoPipeline {
         }
     }
 
-    /// Reçoit une photo de l'appareil, depuis n'importe quel fil.
-    func add(_ data: Data, settings: LookSettings, orientation: CGImagePropertyOrientation) {
+    /// Reçoit une photo de l'appareil, ou une photo retouchée, depuis n'importe quel fil.
+    func add(_ data: Data, settings: LookSettings, orientation: CGImagePropertyOrientation, taken: Date? = nil, edited: Bool? = nil) {
         files.async {
-            let info = PhotoJob.Info(date: Date(), settings: settings, orientation: orientation.rawValue)
+            let info = PhotoJob.Info(date: Date(), settings: settings, orientation: orientation.rawValue, edited: edited, taken: taken)
             let job = self.store.add(data, info: info)
             DispatchQueue.main.async {
                 self.jobs.append(job)
@@ -528,7 +534,7 @@ final class PhotoPipeline {
             if let refusal { return self.finish(job, refusal, jpeg, thumb) }
             self.files.async {
                 self.store.markSaving(true, job)
-                PhotoSaver.save(jpeg, name: job.fileName, date: job.info.date) { failure in
+                PhotoSaver.save(jpeg, name: job.fileName, date: job.info.shownDate) { failure in
                     self.files.async {
                         if failure == nil { self.store.remove(job) } else { self.store.markSaving(false, job) }
                         DispatchQueue.main.async { self.finish(job, failure, jpeg, thumb) }
@@ -542,7 +548,7 @@ final class PhotoPipeline {
         job.failure = failure
         if failure == nil, let jpeg {
             jobs.removeAll { $0 === job }
-            onSaved?(jpeg, thumb, job.info.date)
+            onSaved?(jpeg, thumb, job.info)
         } else {
             newFailure = true
             onFailed?(jpeg, thumb, job.info.date)
@@ -572,12 +578,5 @@ final class PhotoPipeline {
         preview(job) { data in self.onFailed?(data, data.flatMap(PhotoPipeline.thumbnail), job.info.date) }
     }
 
-    private static func thumbnail(_ jpeg: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 400,
-        ] as CFDictionary)
-    }
+    private static func thumbnail(_ jpeg: Data) -> CGImage? { Look.small(jpeg, side: 400) }
 }

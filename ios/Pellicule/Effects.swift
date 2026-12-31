@@ -6,21 +6,17 @@ import ImageIO
 
 /// Réglages de l'onglet Effets, dans l'ordre d'affichage.
 enum Effect: Int, CaseIterable {
-    case vignette, grain, halo, leak, dust, fringe, date, frame
+    case vignette, grain, leak, dust, date, frame
 
     /// Clé des réglages mémorisés. « vignette » et « grain » datent de la 1.0.
-    var key: String { ["vignette", "grain", "halo", "leak", "dust", "fringe", "date", "frame"][rawValue] }
-    var title: String { ["Vignette", "Grain", "Halo", "Fuite", "Poussière", "Franges", "Date", "Cadre"][rawValue] }
+    var key: String { ["vignette", "grain", "leak", "dust", "date", "frame"][rawValue] }
+    var title: String { ["Vignette", "Grain", "Fuite", "Poussière", "Date", "Cadre"][rawValue] }
     /// Nom complet : étiquette sur l'image et VoiceOver.
-    var name: String {
-        ["Vignette", "Grain", "Halo lumineux", "Fuite de lumière", "Poussières et rayures", "Franges de couleur", "Date", "Cadre"][rawValue]
-    }
-    var symbol: String {
-        ["camera.aperture", "aqi.medium", "lightbulb", "sun.max", "sparkles", "camera.filters", "calendar", "photo"][rawValue]
-    }
+    var name: String { ["Vignette", "Grain", "Fuite de lumière", "Poussières et rayures", "Date", "Cadre"][rawValue] }
+    var symbol: String { ["camera.aperture", "aqi.medium", "sun.max", "sparkles", "calendar", "photo"][rawValue] }
     var hasLevel: Bool { self != .date && self != .frame }
     /// Position du curseur au départ. Pour la vignette et le grain : le rendu d'avant les curseurs.
-    var defaultLevel: CGFloat { [0.75, 0.5, 0.5, 0.6, 0.5, 0.4, 1, 1][rawValue] }
+    var defaultLevel: CGFloat { [0.75, 0.5, 0.6, 0.5, 1, 1][rawValue] }
 }
 
 enum FrameStyle: Int, Codable, CaseIterable {
@@ -73,78 +69,34 @@ extension Look {
     private static let overlaySide: CGFloat = 1400
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    // MARK: - Première prise d'une double exposition
+    // MARK: - Copie réduite
 
-    /// Copie réduite de la première prise pour l'aperçu, dessinée sans le processeur graphique (interdit en arrière-plan).
-    static func ghost(_ photo: Data) -> CIImage? {
-        guard let source = CGImageSourceCreateWithData(photo as CFData, nil),
-              let small = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 1440,
-              ] as CFDictionary) else { return nil }
+    /// Première prise d'une double exposition, pour l'aperçu.
+    static func ghost(_ photo: Data) -> CIImage? { reduced(photo, side: 1440) }
+
+    /// Copie redressée, `side` pixels au plus grand côté. Lit la photo sans jamais la déplier entière en mémoire.
+    static func small(_ photo: Data, side: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(photo as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source), [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: side,
+        ] as CFDictionary)
+    }
+
+    /// La même, prête pour Core Image, dessinée sans le processeur graphique (interdit en arrière-plan).
+    static func reduced(_ photo: Data, side: Int) -> CIImage? {
+        guard let small = small(photo, side: side) else { return nil }
         let w = small.width, h = small.height
         guard let buffer = bitmap(w, h, kCVPixelFormatType_32BGRA, { base, row in
-            CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: row, space: outputSpace,
-                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)?
-                .draw(small, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let area = CGRect(x: 0, y: 0, width: w, height: h)
+            let c = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: row, space: outputSpace,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            c?.setFillColor(gray: 1, alpha: 1)   // Sous une image transparente.
+            c?.fill(area)
+            c?.draw(small, in: area)
         }) else { return nil }
         return CIImage(cvPixelBuffer: buffer, options: [.colorSpace: outputSpace])
-    }
-
-    // MARK: - Halo lumineux et franges de couleur
-
-    /// Lueur chaude autour des zones très claires, là où elles débordent sur plus sombre qu'elles. Une surface unie,
-    /// ou un ciel qui s'éclaircit peu à peu, ne déborde sur rien : pas de lueur.
-    static func halo(_ img: CIImage, _ e: CGRect, _ level: CGFloat) -> CIImage {
-        let short = min(e.width, e.height)
-        let slope: CGFloat = 7
-        let row = CIVector(x: 0.213 * slope, y: 0.715 * slope, z: 0.072 * slope, w: 0)
-        func brightness(_ img: CIImage) -> CIImage {
-            img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": row, "inputGVector": row, "inputBVector": row,
-                "inputBiasVector": CIVector(x: -0.82 * slope, y: -0.82 * slope, z: -0.82 * slope, w: 0),
-            ]).applyingFilter("CIColorClamp")
-        }
-        func soft(_ img: CIImage, _ part: CGFloat) -> CIImage {
-            img.clampedToExtent().applyingGaussianBlur(sigma: Double(max(0.5, short * part))).cropped(to: e)
-        }
-        let glow = soft(brightness(img), 0.02)
-        // Ce qui déborde : la lueur moins deux fois la clarté du point. L'image un peu adoucie et la marge évitent
-        // que le bruit d'une surface claire passe pour une suite de petites lampes.
-        let own = brightness(soft(img, 0.002)).applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: -2, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: -2, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: -2, w: 0),
-            "inputBiasVector": CIVector(x: -0.04, y: -0.04, z: -0.04, w: 0),
-        ])
-        let k = level * 2.5
-        let mask = glow.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: own])
-            .settingAlphaOne(in: e)
-            .applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: k, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: k, w: 0),
-            ]).applyingFilter("CIColorClamp")
-        let warm = CIColor(red: 1, green: 0.5, blue: 0.24, alpha: 1, colorSpace: workingSpace) ?? CIColor.red
-        return CIImage(color: warm).cropped(to: e).applyingFilter("CIBlendWithMask", parameters: [
-            kCIInputBackgroundImageKey: img, kCIInputMaskImageKey: mask,
-        ])
-    }
-
-    /// Rouge un peu agrandi, bleu un peu réduit autour du centre : le décalage grandit vers les bords.
-    static func fringe(_ img: CIImage, _ e: CGRect, _ level: CGFloat) -> CIImage {
-        let k = level * 0.012
-        func channel(_ n: Int, scale: CGFloat) -> CIImage {
-            func row(_ i: Int) -> CIVector { CIVector(x: i == n && n == 0 ? 1 : 0, y: i == n && n == 1 ? 1 : 0, z: i == n && n == 2 ? 1 : 0, w: 0) }
-            let t = CGAffineTransform(translationX: e.midX, y: e.midY).scaledBy(x: scale, y: scale).translatedBy(x: -e.midX, y: -e.midY)
-            let moved = scale == 1 ? img : img.clampedToExtent().transformed(by: t).cropped(to: e)
-            return moved.applyingFilter("CIColorMatrix", parameters: ["inputRVector": row(0), "inputGVector": row(1), "inputBVector": row(2)])
-        }
-        let sum = [channel(0, scale: 1 + k), channel(2, scale: 1 - k)].reduce(channel(1, scale: 1)) {
-            $1.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: $0])
-        }
-        return sum.settingAlphaOne(in: e)
     }
 
     // MARK: - Fuite de lumière

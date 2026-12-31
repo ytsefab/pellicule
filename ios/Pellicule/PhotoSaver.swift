@@ -1,5 +1,5 @@
 import ImageIO
-import Photos
+import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
@@ -101,14 +101,23 @@ enum PhotoSaver {
     }
 }
 
-/// Dernière photo en plein écran, avec partage.
-final class PhotoViewController: UIViewController {
-    private let jpeg: Data
+/// Dernière photo en plein écran : la partager, la modifier ou en choisir une autre.
+final class PhotoViewController: UIViewController, PHPickerViewControllerDelegate {
+    private let photo: Data?
     private let imageView = UIImageView()
-    private let shareButton = UIButton(type: .system)
+    private let otherButton: CardButton
+    private let shareButton = CardButton(label: "Partager", symbol: "square.and.arrow.up", title: "Partager")
+    private let editButton = CardButton(label: "Modifier", symbol: "slider.horizontal.3", title: "Modifier")
+    private let photosButton = CardButton(label: "Ouvrir Photos", symbol: "photo.on.rectangle", title: "Ouvrir Photos")
 
-    init(jpeg: Data) {
-        self.jpeg = jpeg
+    /// Ouvre la retouche par-dessus cet écran.
+    var onEdit: ((EditSource) -> Void)?
+
+    /// `photo` nil : aucune photo prise depuis l'ouverture de l'app.
+    init(photo: Data?) {
+        self.photo = photo
+        let title = photo == nil ? "Choisir une photo" : "Autre photo"
+        otherButton = CardButton(label: photo == nil ? title : "Modifier une autre photo", symbol: "photo.badge.plus", title: title)
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         modalTransitionStyle = .crossDissolve
@@ -122,10 +131,19 @@ final class PhotoViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        imageView.image = UIImage(data: jpeg)
+        // À la taille de l'écran : une photo de 48 Mpx dépliée entière occuperait 200 Mo.
+        let side = max(UIScreen.main.nativeBounds.width, UIScreen.main.nativeBounds.height)
+        imageView.image = photo.flatMap { Look.small($0, side: Int(side)) }.map { UIImage(cgImage: $0) }
         imageView.contentMode = .scaleAspectFit
-        imageView.isAccessibilityElement = true
+        imageView.isAccessibilityElement = photo != nil
         imageView.accessibilityLabel = "Dernière photo"
+        let message = UILabel()
+        message.text = "Choisis une photo à modifier.\n\nPellicule ne voit que celle que tu choisis, et ne la change pas : la retouche est enregistrée à part."
+        message.font = .systemFont(ofSize: 16)
+        message.textColor = Palette.ink
+        message.numberOfLines = 0
+        message.textAlignment = .center
+        message.isHidden = photo != nil
 
         let close = UIButton(type: .system)
         close.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)), for: .normal)
@@ -133,16 +151,15 @@ final class PhotoViewController: UIViewController {
         close.accessibilityLabel = "Fermer"
         close.addTarget(self, action: #selector(dismissSelf), for: .touchUpInside)
 
-        shareButton.setImage(UIImage(systemName: "square.and.arrow.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)), for: .normal)
-        shareButton.setTitle("  Partager", for: .normal)
-        shareButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        shareButton.tintColor = Palette.onAccent
-        shareButton.backgroundColor = Palette.accent
-        shareButton.layer.cornerRadius = 22
-        shareButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 22, bottom: 0, right: 22)
+        otherButton.addTarget(self, action: #selector(choose), for: .touchUpInside)
         shareButton.addTarget(self, action: #selector(share), for: .touchUpInside)
+        editButton.addTarget(self, action: #selector(edit), for: .touchUpInside)
+        photosButton.addTarget(self, action: #selector(openPhotos), for: .touchUpInside)
+        let row = UIStackView(arrangedSubviews: photo == nil ? [photosButton, otherButton] : [otherButton, shareButton, editButton])
+        row.distribution = .fillEqually
+        row.spacing = 8
 
-        for v in [imageView, close, shareButton] {
+        for v in [imageView, message, close, row] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -152,13 +169,17 @@ final class PhotoViewController: UIViewController {
             imageView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             imageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             imageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            message.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -40),
+            message.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 36),
+            message.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -36),
             close.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
             close.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
             close.widthAnchor.constraint(equalToConstant: 44),
             close.heightAnchor.constraint(equalToConstant: 44),
-            shareButton.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -20),
-            shareButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            shareButton.heightAnchor.constraint(equalToConstant: 44),
+            row.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            row.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
+            row.heightAnchor.constraint(equalToConstant: 60),
         ])
 
         let swipe = UISwipeGestureRecognizer(target: self, action: #selector(dismissSelf))
@@ -171,6 +192,30 @@ final class PhotoViewController: UIViewController {
     }
 
     @objc private func share() {
-        PhotoSaver.share([jpeg], from: self, source: shareButton)
+        if let photo { PhotoSaver.share([photo], from: self, source: shareButton) }
+    }
+
+    @objc private func edit() {
+        if let photo { onEdit?(.data(photo)) }
+    }
+
+    @objc private func openPhotos() {
+        if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) }
+    }
+
+    /// Le sélecteur appartient à iOS : il montre toutes les photos sans donner à l'app le droit de les lire.
+    @objc private func choose() {
+        var wanted = PHPickerConfiguration()
+        wanted.filter = .images
+        wanted.preferredAssetRepresentationMode = .current   // Le fichier d'origine, sans conversion.
+        let picker = PHPickerViewController(configuration: wanted)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true) {
+            if let provider = results.first?.itemProvider { self.onEdit?(.picked(provider)) }
+        }
     }
 }

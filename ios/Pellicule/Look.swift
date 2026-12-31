@@ -25,10 +25,8 @@ struct LookSettings: Codable {
     // Depuis la 1.5. Les intensités vont de 0 (éteint) à 1.
     /// 1 = le grain d'origine.
     var grainAmount: CGFloat = 1
-    var halo: CGFloat = 0
     var leak: CGFloat = 0
     var dust: CGFloat = 0
-    var fringe: CGFloat = 0
     /// Date de la prise de vue, déjà écrite : elle ne change pas si le rendu est refait un autre jour.
     var stamp: String?
     var frame = FrameStyle.none
@@ -40,7 +38,8 @@ struct LookSettings: Codable {
 
 extension LookSettings {
     /// Lit les réglages d'une photo en attente. Un champ absent ou inconnu prend sa valeur par défaut sans perdre
-    /// les autres : une photo laissée par une version plus ancienne garde son filtre.
+    /// les autres : une photo laissée par une version plus ancienne garde son filtre. Le halo et les franges de la 1.6
+    /// sont ignorés.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init()
@@ -56,10 +55,8 @@ extension LookSettings {
         read(.spread, &spread)
         read(.aspect, &aspect)
         read(.grainAmount, &grainAmount)
-        read(.halo, &halo)
         read(.leak, &leak)
         read(.dust, &dust)
-        read(.fringe, &fringe)
         stamp = try? c.decode(String.self, forKey: .stamp)
         read(.frame, &frame)
         read(.seed, &seed)
@@ -73,6 +70,12 @@ struct PhotoFormat {
     let label: String
     let title: String
     let ratio: CGFloat?
+
+    /// Largeur / hauteur pour une photo de proportions `aspect` : une photo couchée garde son format couché.
+    func ratio(for aspect: CGFloat, screen: CGFloat) -> CGFloat {
+        let upright = ratio ?? screen
+        return aspect > 1 ? 1 / upright : upright
+    }
 }
 
 let FORMATS: [PhotoFormat] = [
@@ -111,8 +114,6 @@ enum Look {
         let extent = input.extent
         var img = s.matrix.apply(to: input)
         if s.blur != .off { img = blur(img, s, extent) }
-        if s.fringe > 0.001 { img = fringe(img, extent, s.fringe) }
-        if s.halo > 0.001 { img = halo(img, extent, s.halo) }
         if s.vignette > 0.001 { img = vignette(img, extent, s.vignette) }
         if s.leak > 0.001 { img = leak(img, extent, s.leak, seed: s.seed) }
         if s.grain { img = grain(img, extent, grainOffset, s.grainAmount) }
@@ -130,6 +131,17 @@ enum Look {
         let y = (e.minY + (e.height - h) / 2).rounded()
         return image.cropped(to: CGRect(x: x, y: y, width: w, height: h))
             .transformed(by: CGAffineTransform(translationX: -x, y: -y))
+    }
+
+    /// Recadre et agrandit ou réduit une image pour remplir une surface de `size` pixels.
+    static func fill(_ image: CIImage, _ size: CGSize) -> CIImage {
+        let base = crop(image, aspect: size.width / size.height)
+        let k = max(size.width / base.extent.width, size.height / base.extent.height)
+        let scaled = base.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        let dx = ((scaled.extent.width - size.width) / 2).rounded()
+        let dy = ((scaled.extent.height - size.height) / 2).rounded()
+        return scaled.cropped(to: CGRect(x: dx, y: dy, width: size.width, height: size.height))
+            .transformed(by: CGAffineTransform(translationX: -dx, y: -dy))
     }
 
     // MARK: - Double exposition
